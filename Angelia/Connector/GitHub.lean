@@ -102,7 +102,9 @@ def externalId (thread : Json) : String :=
 
 /-- One poll. Returns the interval GitHub asks for before the next one. -/
 def poll (ctx : ConnectorCtx) (s : Settings) : IO Nat := do
-  let lastModified := (← ctx.getCursor "poll").bind fun j => (j.getObjValAs? String "lastModified").toOption
+  let cursor ← ctx.getCursor "poll"
+  let lastModified := cursor.bind fun j => (j.getObjValAs? String "lastModified").toOption
+  let lastUnread := cursor.bind fun j => (j.getObjValAs? (Array String) "unread").toOption
   let cond := match lastModified with
     | some lm => #[("If-Modified-Since", lm)]
     | none => #[]
@@ -143,14 +145,20 @@ def poll (ctx : ConnectorCtx) (s : Settings) : IO Nat := do
     events := events.push { externalId := eid, payload }
   let n ← ctx.ingest events
   if n > 0 then ctx.log s!"{n} new"
-  -- What is no longer unread on GitHub was read there: read here too. Only from a complete list,
-  -- or a thread past its last page would count as read.
+  -- A thread GitHub listed unread last time and no longer does was read there: read here too.
+  -- Not one that is merely not listed: a thread marked unread here stays read on GitHub, which
+  -- cannot mark one unread, and that is no reason to read it here again. Only from complete
+  -- lists, or a thread past the last page fetched would count as read.
+  let unread := threads.filterMap (·.getObjValAs? String "id" |>.toOption)
   if s.readSync && complete then
-    let unread := threads.filterMap (·.getObjValAs? String "id" |>.toOption)
-    let changed ← Db.withTransaction ctx.db (Db.markReadExceptThreads ctx.db ctx.name unread)
-    if !changed.isEmpty then bumpChanges (some changed)
-  if let some lm := first.header? "last-modified" then
-    ctx.setCursor "poll" (Json.mkObj [("lastModified", lm)])
+    if let some last := lastUnread then
+      let left := last.filter (!unread.contains ·)
+      let pending ← pendingReadIds
+      let changed ← Db.withTransaction ctx.db (Db.markThreadsRead ctx.db ctx.name left pending)
+      if !changed.isEmpty then bumpChanges (some changed)
+  ctx.setCursor "poll" (Json.mkObj [
+    ("lastModified", toJson ((first.header? "last-modified").orElse fun _ => lastModified)),
+    ("unread", toJson (if complete then some unread else lastUnread))])
   ctx.health "ok" (some s!"{threads.size} unread thread(s) on GitHub")
   return interval
 

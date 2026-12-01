@@ -203,8 +203,9 @@ def applyFlags (ctx : ConnectorCtx) (ev : Json) : IO Unit := do
   let read := (ev.getObjValAs? String "op").toOption == some "add"
   let ids := (ev.getObjValAs? (Array Nat) "messages").toOption.getD #[]
   if ids.isEmpty then return
+  let pending ← pendingReadIds
   let changed ← Db.withTransaction ctx.db
-    (Db.setReadByExternalIds ctx.db ctx.name (ids.map toString) read)
+    (Db.setReadByExternalIds ctx.db ctx.name (ids.map toString) read pending)
   if !changed.isEmpty then bumpChanges (some changed)
 
 /-- One event queue's lifetime: register, catch up, then apply events until the queue is gone. -/
@@ -221,8 +222,9 @@ partial def session (ctx : ConnectorCtx) (s : Settings) (me : Nat) : IO Unit := 
     let complete := !((unread.bind (·.getObjValAs? Bool "old_unreads_missing" |>.toOption)).getD false)
     if let some u := unread then
       if complete then
+        let pending ← pendingReadIds
         let changed ← Db.withTransaction ctx.db
-          (Db.reconcileRead ctx.db ctx.name ((unreadIds u).map toString))
+          (Db.reconcileRead ctx.db ctx.name ((unreadIds u).map toString) pending)
         if !changed.isEmpty then bumpChanges (some changed)
   ctx.health "ok" (some "listening")
   while !(← ctx.stopping) do

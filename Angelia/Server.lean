@@ -438,8 +438,7 @@ def patchNotifications (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ApiRe
   let changed ← ctx.dbM fun db => Db.setFlags db scope ids read archived starred
   liftIO (bumpChanges (some changed))
   -- Read here, read where it came from.
-  if let some r := read then
-    ctx.dbM fun db => Connector.writeBackRead ctx.config.sources ctx.config.dbPath db changed r
+  if read.isSome then liftIO (Connector.writeBackRead ctx.config.sources ctx.config.dbPath changed)
   ok (Json.mkObj [("updated", changed.size)])
 
 /-- Attach or detach a label. Under a label scope only the scope's own labels can be touched;

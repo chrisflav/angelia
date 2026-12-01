@@ -282,12 +282,14 @@ def insertRefs (db : Conn) (source externalId : String) (refs : Array String) : 
 
 /-- Set `read` on the notifications of `source` known by one of `refs`, where it differs.
     Returns the ids changed. -/
-def setReadByRefs (db : Conn) (source : String) (refs : Array String) (read : Bool) :
-    IO (Array Int) := do
+def setReadByRefs (db : Conn) (source : String) (refs : Array String) (read : Bool)
+    (except : Array Int := #[]) : IO (Array Int) := do
   if refs.isEmpty then return #[]
   let list := (toJson refs).compress
+  let ex := (toJson except).compress
   let rows ← (← db query!"UPDATE notification SET read = {read}
     WHERE source = {source} AND read != {read} AND outgoing = 0
+      AND id NOT IN (SELECT value FROM json_each({ex}))
       AND external_id IN (SELECT external_id FROM ref
       WHERE source = {source} AND ref IN (SELECT value FROM json_each({list})))
     RETURNING id" as Int64).toArray
@@ -305,12 +307,14 @@ def refsRead (db : Conn) (source : String) (refs : Array String) : IO (Array Str
 /-- Set `read` on the notifications of `source` derived from these external ids, where it
     differs. Returns the ids changed. -/
 def setReadByExternalIds (db : Conn) (source : String) (externalIds : Array String)
-    (read : Bool) : IO (Array Int) := do
+    (read : Bool) (except : Array Int := #[]) : IO (Array Int) := do
   if externalIds.isEmpty then return #[]
   let k ← Vault.keys
   let list := (toJson (externalIds.map (Vault.keyedId k source))).compress
+  let ex := (toJson except).compress
   let rows ← (← db query!"UPDATE notification SET read = {read}
     WHERE source = {source} AND read != {read} AND outgoing = 0
+      AND id NOT IN (SELECT value FROM json_each({ex}))
       AND external_id IN (SELECT value FROM json_each({list}))
     RETURNING id" as Int64).toArray
   return rows.map (·.toInt)
@@ -318,27 +322,39 @@ def setReadByExternalIds (db : Conn) (source : String) (externalIds : Array Stri
 /-- Make a source's read state the source's own: unread exactly the notifications derived from
     `unread` (external ids), read every other one -- for a source that can say everything it
     holds unread (Zulip, on connecting). Sent ones are read anyway. Returns the ids changed. -/
-def reconcileRead (db : Conn) (source : String) (unread : Array String) : IO (Array Int) := do
+def reconcileRead (db : Conn) (source : String) (unread : Array String)
+    (except : Array Int := #[]) : IO (Array Int) := do
   let k ← Vault.keys
   let list := (toJson (unread.map (Vault.keyedId k source))).compress
+  let ex := (toJson except).compress
   let rows ← (← db query!"UPDATE notification
     SET read = CASE WHEN external_id IN (SELECT value FROM json_each({list})) THEN 0 ELSE 1 END
-    WHERE source = {source} AND outgoing = 0
+    WHERE source = {source} AND outgoing = 0 AND id NOT IN (SELECT value FROM json_each({ex}))
       AND read != CASE WHEN external_id IN (SELECT value FROM json_each({list})) THEN 0 ELSE 1 END
     RETURNING id" as Int64).toArray
   return rows.map (·.toInt)
 
-/-- Mark read the unread notifications of `source` whose thread is not among `threads` (thread
-    keys): for a source that lists the threads still unread (GitHub). Returns the ids changed. -/
-def markReadExceptThreads (db : Conn) (source : String) (threads : Array String) :
-    IO (Array Int) := do
+/-- Mark read the unread notifications of `source` in these threads (thread keys): for a source
+    whose threads are read as a whole (GitHub). Returns the ids changed. -/
+def markThreadsRead (db : Conn) (source : String) (threads : Array String)
+    (except : Array Int := #[]) : IO (Array Int) := do
+  if threads.isEmpty then return #[]
   let k ← Vault.keys
   let list := (toJson (threads.map (Vault.keyedId k source))).compress
+  let ex := (toJson except).compress
   let rows ← (← db query!"UPDATE notification SET read = 1
     WHERE source = {source} AND read = 0 AND outgoing = 0
-      AND (thread_key IS NULL OR thread_key NOT IN (SELECT value FROM json_each({list})))
+      AND thread_key IN (SELECT value FROM json_each({list}))
+      AND id NOT IN (SELECT value FROM json_each({ex}))
     RETURNING id" as Int64).toArray
   return rows.map (·.toInt)
+
+/-- The read flags of these notifications, as they are now. -/
+def readStates (db : Conn) (ids : Array Int) : IO (Array (Int × Bool)) := do
+  let list := (toJson ids).compress
+  let rows ← (← db query!"SELECT id, read FROM notification
+    WHERE id IN (SELECT value FROM json_each({list}))" as (Int64 × Bool)).toArray
+  return rows.map fun (i, r) => (i.toInt, r)
 
 /-- Whether a raw event is already stored. Lets a connector skip enriching events it has. -/
 def rawExists (db : Conn) (source externalId : String) : IO Bool := do
@@ -558,6 +574,7 @@ where
 
 /-- What a source knows a notification by, to be told it was read (see `Db.insertRefs`). -/
 structure ReadTarget where
+  id : Int
   source : String
   externalId : String
   /-- In the clear, as the source gave it. -/
@@ -577,7 +594,8 @@ def readTargets (db : Conn) (ids : Array Int) : IO (Array ReadTarget) := do
     let (externalId, data) ← r.decrypt k
     let refs ← (← db query!"SELECT ref FROM ref WHERE source = {r.source}
       AND external_id = {r.keyedId}" as String).toArray
-    return some { source := r.source, externalId, threadKey := data.threadKey, refs }
+    return some { id := r.id.toInt, source := r.source, externalId, threadKey := data.threadKey,
+                  refs }
 
 /-- A notification, if it exists and is visible under `scope`. -/
 def getNotification (db : Conn) (scope : Scope) (id : Int) : IO (Option Notification) := do

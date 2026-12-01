@@ -300,6 +300,15 @@ def backfillRefs (ctx : ConnectorCtx) (c : Conn) (folder : String) (mb : Conn.Ma
             #[refOf folder mb.uidValidity uid]
     start := stop + 1
 
+/-- Mark messages of the selected folder read or unread, 500 UIDs to a command: a command line
+    has a limit (Dovecot's is 64 KB), and scattered UIDs do not shorten into ranges. -/
+def storeSeenChunked (c : Conn) (uids : Array Nat) (seen : Bool) : IO Unit := do
+  let sorted := uids.qsort (· < ·)
+  let mut i := 0
+  while i < sorted.size do
+    c.storeSeen (uidSet (sorted.extract i (i + 500))) seen
+    i := i + 500
+
 /-- Bring read state over from the server: every message up to `lastUid` is read here exactly
     when it is `\Seen` there. Run on every sync, which a flag changed by another client also
     sets off (see `Conn.idle`).
@@ -307,7 +316,7 @@ def backfillRefs (ctx : ConnectorCtx) (c : Conn) (folder : String) (mb : Conn.Ma
     The first time (`union`), read in either place counts as read in both: what was read here
     before read state was synced is marked `\Seen` on the server rather than made unread here. -/
 def syncSeen (ctx : ConnectorCtx) (c : Conn) (folder : String) (uidValidity lastUid : Nat)
-    (union : Bool := false) : IO Unit := do
+    (union : Bool := false) (pull : Bool := true) : IO Unit := do
   if lastUid == 0 then return
   let fs ← c.fetchFlags s!"1:{lastUid}"
   let ref (f : Fetched) := f.uid.map (refOf folder uidValidity ·)
@@ -319,13 +328,18 @@ def syncSeen (ctx : ConnectorCtx) (c : Conn) (folder : String) (uidValidity last
     if !uids.isEmpty then
       -- Read-write for the change; the next sync examines the folder again.
       discard <| c.select folder
-      c.storeSeen (uidSet (uids.qsort (· < ·))) true
+      storeSeenChunked c uids true
       ctx.log s!"{folder}: {uids.size} read here marked read on the server"
       let marked := readHere.foldl (·.insert ·) ({} : Std.HashSet String)
       unseen := unseen.filter (!marked.contains ·)
+  -- The sent folder only gives: a message in it and in the inbox (a copy to oneself) is read
+  -- or not by the inbox's flags, not by the always-\Seen sent copy's.
+  if !pull then return
+  -- A change made here and still on its way is not undone by the state from before it.
+  let pending ← pendingReadIds
   let changed ← Db.withTransaction ctx.db do
-    return (← Db.setReadByRefs ctx.db ctx.name seen true) ++
-      (← Db.setReadByRefs ctx.db ctx.name unseen false)
+    return (← Db.setReadByRefs ctx.db ctx.name seen true pending) ++
+      (← Db.setReadByRefs ctx.db ctx.name unseen false pending)
   if !changed.isEmpty then bumpChanges (some changed)
 
 /-- Fetch everything above the cursor and ingest it, in batches (see `batchBytes`), the cursor
@@ -380,7 +394,7 @@ def syncFolder (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String)
   if s.readSync then
     let first := !refsDone
     if first then backfillRefs ctx c folder mb
-    syncSeen ctx c folder mb.uidValidity last (union := first)
+    syncSeen ctx c folder mb.uidValidity last (union := first) (pull := !outgoing)
     if first then
       refsDone := true
       cursorAt last refsDone
@@ -520,12 +534,21 @@ def checkDraft (d : Draft) : Except String Unit := do
   for a in d.to ++ d.cc ++ d.bcc do
     if (Mail.parseAddressList a).isEmpty then throw s!"not an address: {a}"
 
+/-- Settings loaded for passing on read state, kept per source: their credentials keep an OAuth
+    access token until it expires, rather than a refresh for every change. -/
+initialize readSettings : IO.Ref (Array (String × Settings)) ← IO.mkRef #[]
+
 /-- Mark messages read (`\Seen`) or unread on the server, in every folder they are in (their
     refs), a folder at a time; a ref from before a `UIDVALIDITY` reset no longer names the
     message, and is skipped. -/
 def setRead (source : SourceConfig) (dbPath : System.FilePath) (targets : Array Db.ReadTarget)
     (read : Bool) : IO Unit := do
-  let s ← Settings.load source.name dbPath source.settings (checkCredentials := false)
+  let s ← match (← readSettings.get).find? (·.1 == source.name) with
+    | some (_, s) => pure s
+    | none =>
+      let s ← Settings.load source.name dbPath source.settings (checkCredentials := false)
+      readSettings.modify (·.push (source.name, s))
+      pure s
   if !s.readSync then return
   let places := targets.flatMap (·.refs) |>.filterMap parseRef
   if places.isEmpty then return
@@ -534,12 +557,18 @@ def setRead (source : SourceConfig) (dbPath : System.FilePath) (targets : Array 
   let c ← Conn.open s.transport
   try
     c.login (← s.credentials)
+    -- A folder that fails (renamed, read-only) does not keep the others from it; the change is
+    -- tried again as a whole afterwards, which a folder already done takes no harm from.
+    let mut failed := #[]
     for folder in folders do
-      let mb ← c.select folder
-      let uids := places.filterMap fun (f, v, u) =>
-        if f == folder && v == mb.uidValidity then some u else none
-      if !uids.isEmpty then c.storeSeen (uidSet (uids.qsort (· < ·))) read
+      try
+        let mb ← c.select folder
+        let uids := places.filterMap fun (f, v, u) =>
+          if f == folder && v == mb.uidValidity then some u else none
+        if !uids.isEmpty then storeSeenChunked c uids read
+      catch e => failed := failed.push s!"{folder}: {e}"
     c.logout
+    if !failed.isEmpty then throw (IO.userError ("; ".intercalate failed.toList))
   catch e =>
     c.close
     throw e

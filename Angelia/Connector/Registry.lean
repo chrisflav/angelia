@@ -1,3 +1,4 @@
+import Std.Sync.Mutex
 import Angelia.Connector.Imap
 import Angelia.Connector.GitHub
 import Angelia.Connector.Zulip
@@ -73,20 +74,54 @@ def normalizerFor (sources : Array SourceConfig) (source : String) : Option Norm
   let s ← sources.find? (·.name == source)
   return (← kind? s.kind).normalize
 
-/-- Tell the sources of these notifications that they were read (or unread), each its own way
-    (`Kind.setRead`). What a source needs to be told is looked up now; the telling happens in the
-    background, so a source that is slow or down holds up nothing here, and is logged. -/
-def writeBackRead (sources : Array SourceConfig) (dbPath : System.FilePath) (db : Db.Conn)
-    (ids : Array Int) (read : Bool) : IO Unit := do
+/-- One lock per source, held while a change of read state is passed on to it: changes go to a
+    source one at a time and in order, over one connection at a time. -/
+initialize readWriters : IO.Ref (Array (String × Std.Mutex Unit)) ← IO.mkRef #[]
+
+def readWriter (source : String) : IO (Std.Mutex Unit) := do
+  if let some (_, m) := (← readWriters.get).find? (·.1 == source) then return m
+  let m ← Std.Mutex.new ()
+  readWriters.modifyGet fun ws => match ws.find? (·.1 == source) with
+    | some (_, existing) => (existing, ws)
+    | none => (m, ws.push (source, m))
+
+/-- Pass on the read state the targets have now -- not what was asked for, so a later change
+    wins -- trying up to five times, with pauses. -/
+def passOnRead (kind : Kind) (source : SourceConfig) (dbPath : System.FilePath) (db : Db.Conn)
+    (ts : Array Db.ReadTarget) : IO Unit := do
+  for attempt in [1:6] do
+    let once : IO Unit := do
+      let states ← Db.readStates db (ts.map (·.id))
+      for read in [true, false] do
+        let group := ts.filter fun t => states.contains (t.id, read)
+        if !group.isEmpty then kind.setRead source dbPath group read
+    match ← once.toBaseIO with
+    | .ok () => return
+    | .error e =>
+      log source.name s!"could not pass on read state (attempt {attempt} of 5): {e}"
+      if attempt < 5 then IO.sleep (UInt32.ofNat (30000 * attempt))
+
+/-- Tell the sources of these notifications that they were read or unread, each its own way
+    (`Kind.setRead`), in the background, so a source that is slow or down holds up nothing here.
+
+    A source takes the changes one at a time, each sent as it stands when sent: so a quick
+    read-and-unread ends as it ended here. Until a change has landed (or been given up), syncing
+    read state in leaves the notification alone (`pendingReadIds`), so the source's state from
+    before it does not undo it. -/
+def writeBackRead (sources : Array SourceConfig) (dbPath : System.FilePath) (ids : Array Int) :
+    IO Unit := do
   if ids.isEmpty then return
-  let targets ← Db.readTargets db ids
-  for source in sources do
-    let ts := targets.filter (·.source == source.name)
-    if ts.isEmpty then continue
-    let some kind := kind? source.kind | continue
-    discard <| IO.asTask (prio := .dedicated) do
-      try kind.setRead source dbPath ts read
-      catch e =>
-        log source.name s!"could not mark {ts.size} {if read then "read" else "unread"} there: {e}"
+  let gen ← beginPendingReads ids
+  discard <| IO.asTask (prio := .dedicated) do
+    let work : IO Unit := do
+      let db ← Db.connect dbPath
+      let targets ← Db.readTargets db ids
+      for source in sources do
+        let ts := targets.filter (·.source == source.name)
+        if ts.isEmpty then continue
+        let some kind := kind? source.kind | continue
+        (← readWriter source.name).atomically (passOnRead kind source dbPath db ts)
+    if let .error e ← work.toBaseIO then log "main" s!"passing on read state failed: {e}"
+    endPendingReads ids gen
 
 end Angelia.Connector

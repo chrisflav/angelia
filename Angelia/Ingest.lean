@@ -1,5 +1,6 @@
 import Angelia.Db
 import Angelia.Config
+import Std.Data.HashMap
 
 /-!
 # Ingestion
@@ -39,6 +40,23 @@ def changesSince (seen : Nat) : IO (Nat × Change) := do
   let newer := log.filter (·.1 > seen)
   if newer.size < seq - seen then return (seq, none)
   return (seq, newer.foldl (fun acc (_, c) => do (← acc) ++ (← c)) (some #[]))
+
+/-- Read changes made here and not yet passed on to their source, by notification, with the
+    generation of the latest change: what syncing read state in leaves alone until they have
+    landed, or the source's state from before them would undo them. -/
+initialize pendingReads : IO.Ref (Nat × Std.HashMap Int Nat) ← IO.mkRef (0, {})
+
+/-- The notifications with a read change on its way to their source. -/
+def pendingReadIds : IO (Array Int) := return (← pendingReads.get).2.toArray.map (·.1)
+
+/-- Note a read change on its way to the source; returns its generation. -/
+def beginPendingReads (ids : Array Int) : IO Nat := pendingReads.modifyGet fun (g, m) =>
+  (g + 1, (g + 1, ids.foldl (fun m i => m.insert i (g + 1)) m))
+
+/-- It has landed (or been given up): drop what is still at this generation -- a later change
+    to the same notification keeps its own. -/
+def endPendingReads (ids : Array Int) (gen : Nat) : IO Unit := pendingReads.modify fun (g, m) =>
+  (g, ids.foldl (fun m i => if m.get? i == some gen then m.erase i else m) m)
 
 /-- The context a connector runs in. -/
 structure ConnectorCtx where
