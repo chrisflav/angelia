@@ -244,6 +244,64 @@ def sendingTests (s : Suite) : IO Unit := do
   s.eq "scope: send off by default" ((fromJson? (Json.mkObj []) : Except String Scope).toOption.map (·.send))
     (some false)
 
+/-- Zulip messages as `/messages` returns them, with what the connector adds. -/
+def zulipChannelMsg : Json := Json.mkObj [
+  ("id", 501), ("type", "stream"), ("sender_id", 7), ("sender_full_name", "Ann Example"),
+  ("sender_email", "ann@example.org"), ("display_recipient", "general"), ("stream_id", 3),
+  ("subject", "Plans"), ("content", "@**Christian** see **this**"), ("timestamp", 1792497787),
+  ("flags", toJson #["mentioned"]), ("site", "https://zulip.example.org"), ("ownId", 1),
+  ("outgoing", false)]
+
+def zulipDm : Json := Json.mkObj [
+  ("id", 502), ("type", "private"), ("sender_id", 1), ("sender_full_name", "Christian"),
+  ("display_recipient", Json.arr #[
+    Json.mkObj [("id", 1), ("email", "me@example.org"), ("full_name", "Christian")],
+    Json.mkObj [("id", 9), ("email", "bob@example.org"), ("full_name", "Bob")],
+    Json.mkObj [("id", 7), ("email", "ann@example.org"), ("full_name", "Ann Example")]]),
+  ("subject", ""), ("content", "hi"), ("timestamp", 1792497800), ("flags", toJson #["read"]),
+  ("site", "https://zulip.example.org"), ("ownId", 1), ("outgoing", true)]
+
+def readSyncTests (s : Suite) : IO Unit := do
+  IO.println "zulip"
+  match Connector.Zulip.normalize zulipChannelMsg with
+  | .ok n =>
+    s.eq "zulip channel title" n.title "#general > Plans"
+    s.eq "zulip channel thread, topic without case" n.threadKey (some "stream:3:plans")
+    s.eq "zulip author" n.author "Ann Example"
+    s.eq "zulip unread" n.read false
+    s.eq "zulip link" n.url (some "https://zulip.example.org/#narrow/id/501")
+    s.eq "zulip body is the Markdown" n.body "@**Christian** see **this**"
+  | .error e => s.check "zulip channel normalize" false e
+  match Connector.Zulip.normalize zulipDm with
+  | .ok n =>
+    s.eq "zulip dm title: the others" n.title "Direct message with Bob, Ann Example"
+    s.eq "zulip dm thread: everyone, by id" n.threadKey (some "dm:1,7,9")
+    s.eq "zulip own message: outgoing and read" (n.outgoing, n.read) (true, true)
+  | .error e => s.check "zulip dm normalize" false e
+  let src : SourceConfig := { name := "zulip", kind := "zulip"
+                              settings := Json.mkObj [("email", "me@example.org")] }
+  s.eq "zulip reply to a channel: same channel and topic"
+    (Connector.Zulip.replyDraft src zulipChannelMsg false) (some { to := #["#general"], subject := "Plans" })
+  s.eq "zulip reply to a dm: the others"
+    ((Connector.Zulip.replyDraft src zulipDm false).map (·.to)) (some #["bob@example.org", "ann@example.org"])
+  s.eq "zulip draft: channel and topic" (Connector.Zulip.checkDraft { to := #["#general"], subject := "x" } |>.toOption) (some ())
+  s.check "zulip draft: a channel needs a topic" (Connector.Zulip.checkDraft { to := #["#general"] } matches .error _)
+  s.check "zulip draft: not channel and people" (Connector.Zulip.checkDraft { to := #["#general", "a@b.org"], subject := "x" } matches .error _)
+  s.check "zulip draft: people" (Connector.Zulip.checkDraft { to := #["Ann <ann@example.org>"] } matches .ok _)
+  let unread := Json.parse "{\"pms\":[{\"other_user_id\":7,\"unread_message_ids\":[1,2]}],\"streams\":[{\"stream_id\":3,\"topic\":\"x\",\"unread_message_ids\":[5]}],\"huddles\":[],\"mentions\":[5,9],\"count\":3,\"old_unreads_missing\":false}"
+  s.eq "zulip unread ids" ((unread.toOption.map Connector.Zulip.unreadIds).map (·.qsort (· < ·))) (some #[1, 2, 5, 5, 9])
+  IO.println "read sync"
+  s.eq "imap ref round trip" (Connector.ImapSource.parseRef (Connector.ImapSource.refOf "Archiv: 2026/a" 14 812))
+    (some ("Archiv: 2026/a", 14, 812))
+  s.eq "imap ref of a fetched message"
+    (Connector.ImapSource.toRawEvent "INBOX" 7 1000 false { seq := 1, uid := some 42, body := some "x" }).refs
+    #["7:42:INBOX"]
+  s.check "imap draft: addresses" (Connector.ImapSource.checkDraft { to := #["Ann <a@b.org>, c@d.org"] } matches .ok _)
+  s.check "imap draft: not an address" (Connector.ImapSource.checkDraft { to := #["#general"] } matches .error _)
+  s.eq "fetch: a header part is the body"
+    ((Response.fetch? #[.text "* 3 FETCH (UID 17 BODY[HEADER.FIELDS (MESSAGE-ID)] {24}",
+      .literal "Message-ID: <a@b>\r\n\r\n", .text ")"]).bind (·.body)) (some "Message-ID: <a@b>\r\n\r\n")
+
 def mimeTests (s : Suite) : IO Unit := do
   s.eq "html: links keep their target"
     (htmlToText "see <a href=\"https://x.org/a?b=1&amp;c=2\" target=_blank>the slides</a>, <a href='https://y.org'>https://y.org</a>")
@@ -537,6 +595,7 @@ def main : IO UInt32 := do
   mimeTests s
   attachmentTests s
   sendingTests s
+  readSyncTests s
   imapTests s
   githubTests s
   ruleTests s

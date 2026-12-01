@@ -188,6 +188,30 @@ def fetchSizes (c : Conn) (set : String) (byUid : Bool) : IO (Array Fetched) := 
   let rs ← c.command s!"{pre}FETCH {set} (UID RFC822.SIZE)"
   return rs.filterMap Response.fetch?
 
+/-- Open a mailbox read-write, to change flags in it (`storeSeen`); syncing uses `examine`. -/
+def select (c : Conn) (mailbox : String) : IO Mailbox := do
+  let name ← match quote (encodeMailbox mailbox) with
+    | .ok n => pure n
+    | .error e => throw (IO.userError e)
+  let rs ← c.command s!"SELECT {name}"
+  return { uidValidity := (rs.findSome? (·.codeNat? "UIDVALIDITY")).getD 0
+           uidNext := rs.findSome? (·.codeNat? "UIDNEXT")
+           exists_ := (rs.findSome? Response.exists?).getD 0 }
+
+/-- Mark messages of the selected mailbox read (`\Seen`) or unread. -/
+def storeSeen (c : Conn) (uidSet : String) (seen : Bool) : IO Unit := do
+  discard <| c.command s!"UID STORE {uidSet} {if seen then "+" else "-"}FLAGS.SILENT (\\Seen)"
+
+/-- The flags of the messages in `set` (a UID set), without their contents. -/
+def fetchFlags (c : Conn) (set : String) : IO (Array Fetched) := do
+  let rs ← c.command s!"UID FETCH {set} (UID FLAGS)"
+  return rs.filterMap Response.fetch?
+
+/-- The `Message-ID` header of the messages in `set` (a sequence set), in `body`. -/
+def fetchMessageIds (c : Conn) (set : String) : IO (Array Fetched) := do
+  let rs ← c.command s!"FETCH {set} (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
+  return rs.filterMap Response.fetch?
+
 /-- Every mailbox, with its attributes. -/
 def list (c : Conn) : IO (Array (List String × String)) := do
   let rs ← c.command "LIST \"\" \"*\""
@@ -224,7 +248,10 @@ partial def idle (c : Conn) : IO Bool := do
         else if status == "OK" then return changed
         else throw (commandError "IDLE" status text)
       | none =>
-        let changed := changed || (r.exists?).isSome || (r.head.splitOn " ").contains "RECENT"
+        -- New mail (`EXISTS`, `RECENT`), or flags changed by another client (`FETCH`), which is how
+        -- a message read elsewhere is noticed as soon as it is.
+        let words := r.head.splitOn " "
+        let changed := changed || (r.exists?).isSome || words.contains "RECENT" || words.contains "FETCH"
         if changed then c.sendDone
         loop changed
   loop false

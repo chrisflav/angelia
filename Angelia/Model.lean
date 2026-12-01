@@ -18,6 +18,10 @@ namespace Angelia
 structure RawEvent where
   externalId : String
   payload : Json
+  /-- Other names the source knows the event by, where it is not by its `externalId` alone: an
+      IMAP message is a UID in each folder it is in. What syncing read state back and forth
+      looks a notification up by (see `Db.setReadByRefs`). -/
+  refs : Array String := #[]
 deriving Inhabited
 
 /-- A file that came with a notification, as listed; the content stays in the raw event and is

@@ -32,6 +32,13 @@
       "tokenCommand": ["pass", "show", "github/notifications-token"]
     },
     {
+      "name": "zulip",
+      "kind": "zulip",
+      "site": "https://zulip.example.org",
+      "email": "me@example.org",
+      "apiKeyCommand": ["pass", "show", "zulip/api-key"]
+    },
+    {
       "name": "sms",
       "kind": "ingest",
       "tokenCommand": ["pass", "show", "angelia/sms-ingest"]

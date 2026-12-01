@@ -15,7 +15,8 @@ notification says what happened rather than only that something did.
 
 Settings: `token` / `tokenCommand` (a classic PAT with the `notifications` scope, or a fine-grained
 one with notification access), `intervalSeconds` (60), `fetchComments` (true), `apiUrl`
-(`https://api.github.com`, for GitHub Enterprise).
+(`https://api.github.com`, for GitHub Enterprise), `readSync` (true: a thread read here is marked read
+on GitHub, and one GitHub no longer lists unread is read here).
 -/
 
 open Lean
@@ -67,6 +68,9 @@ structure Settings where
   intervalSeconds : Nat
   fetchComments : Bool
   apiUrl : String
+  /-- Keep read state in step with GitHub: a thread read here is marked read there, and one no
+      longer unread there is read here. -/
+  readSync : Bool
 
 def Settings.load (j : Json) : IO Settings := do
   let some token ← secret j "token" | throw (IO.userError "github: 'token' or 'tokenCommand' is required")
@@ -74,7 +78,8 @@ def Settings.load (j : Json) : IO Settings := do
     token
     intervalSeconds := (j.getObjValAs? Nat "intervalSeconds").toOption.getD 60
     fetchComments := (j.getObjValAs? Bool "fetchComments").toOption.getD true
-    apiUrl := (j.getObjValAs? String "apiUrl").toOption.getD "https://api.github.com" }
+    apiUrl := (j.getObjValAs? String "apiUrl").toOption.getD "https://api.github.com"
+    readSync := (j.getObjValAs? Bool "readSync").toOption.getD true }
 
 def headers (s : Settings) : Array (String × String) :=
   #[("Authorization", s!"Bearer {s.token}"), ("Accept", "application/vnd.github+json"),
@@ -111,13 +116,17 @@ def poll (ctx : ConnectorCtx) (s : Settings) : IO Nat := do
   -- Follow pagination, a bounded number of pages.
   let mut threads : Array Json := #[]
   let mut resp := first
+  -- Whether every unread thread was listed, not only the first pages of them.
+  let mut complete := false
   for _ in [0:10] do
     match Json.parse resp.body with
     | .ok (.arr ts) => threads := threads ++ ts
     | _ => throw (IO.userError "GitHub returned something other than a list")
     match resp.header? "link" >>= nextLink with
     | some next => resp ← Http.request "GET" next (headers s)
-    | none => break
+    | none =>
+      complete := true
+      break
   let mut events : Array RawEvent := #[]
   for t in threads do
     let eid := externalId t
@@ -134,10 +143,31 @@ def poll (ctx : ConnectorCtx) (s : Settings) : IO Nat := do
     events := events.push { externalId := eid, payload }
   let n ← ctx.ingest events
   if n > 0 then ctx.log s!"{n} new"
+  -- What is no longer unread on GitHub was read there: read here too. Only from a complete list,
+  -- or a thread past its last page would count as read.
+  if s.readSync && complete then
+    let unread := threads.filterMap (·.getObjValAs? String "id" |>.toOption)
+    let changed ← Db.withTransaction ctx.db (Db.markReadExceptThreads ctx.db ctx.name unread)
+    if !changed.isEmpty then bumpChanges (some changed)
   if let some lm := first.header? "last-modified" then
     ctx.setCursor "poll" (Json.mkObj [("lastModified", lm)])
   ctx.health "ok" (some s!"{threads.size} unread thread(s) on GitHub")
   return interval
+
+/-- Mark threads read on GitHub (`PATCH /notifications/threads/:id`) as their notifications are
+    read here. GitHub has no way to mark one unread again, so that is not passed on. -/
+def setRead (source : SourceConfig) (_dbPath : System.FilePath) (targets : Array Db.ReadTarget)
+    (read : Bool) : IO Unit := do
+  if !read then return
+  let s ← Settings.load source.settings
+  if !s.readSync then return
+  let threads := targets.filterMap (·.threadKey) |>.foldl
+    (fun (ts : Array String) t => if ts.contains t then ts else ts.push t) #[]
+  for t in threads do
+    let r ← Http.request "PATCH" s!"{s.apiUrl}/notifications/threads/{t}" (headers s)
+    -- 205 Reset Content; 304 when it was read already.
+    if r.status != 205 && r.status != 304 && r.status != 200 then
+      throw (IO.userError s!"GitHub answered {r.status} for thread {t}: {truncate r.body 200}")
 
 partial def run (ctx : ConnectorCtx) : IO Unit := do
   let s ← Settings.load ctx.source.settings

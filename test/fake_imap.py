@@ -24,7 +24,7 @@ PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 11143
 
 lock = threading.Lock()
 # Folder name -> (UIDVALIDITY, attributes, [(uid, bytes)]).
-folders = {"INBOX": (1234, "", []), "Sent": (5678, " \\Sent", [])}
+folders = {"INBOX": (1234, "", []), "Sent": (5678, " \\Sent", [])}  # messages: [uid, bytes, flags]
 seen_files = set()
 idlers = {}  # handler -> folder it is idling on
 
@@ -32,7 +32,7 @@ idlers = {}  # handler -> folder it is idling on
 def add(folder, data):
     with lock:
         msgs = folders[folder][2]
-        msgs.append(((msgs[-1][0] + 1) if msgs else 100, data))
+        msgs.append([(msgs[-1][0] + 1) if msgs else 100, data, set()])
         count = len(msgs)
     for h, f in list(idlers.items()):
         if f == folder:
@@ -127,18 +127,45 @@ class Handler(socketserver.StreamRequestHandler):
                 with lock:
                     snapshot = list(folders[selected][2])
                 by_uid = cmd == "UID FETCH"
-                keys = [u for u, _ in snapshot] if by_uid else list(range(1, len(snapshot) + 1))
+                keys = [m[0] for m in snapshot] if by_uid else list(range(1, len(snapshot) + 1))
                 for k in parse_set(spec, keys):
                     seq = keys.index(k) + 1 if by_uid else k
-                    uid, data = snapshot[seq - 1]
-                    if "BODY" not in items.upper():
+                    uid, data, flags = snapshot[seq - 1]
+                    up = items.upper()
+                    if "HEADER.FIELDS" in up:
+                        m = re.search(rb"(?im)^message-id:[^\r\n]*\r\n", data)
+                        head = (m.group(0) if m else b"") + b"\r\n"
+                        self.send(f"* {seq} FETCH (UID {uid} BODY[HEADER.FIELDS (MESSAGE-ID)] "
+                                  f"{{{len(head)}}}\r\n".encode() + head + b")\r\n")
+                        continue
+                    if "BODY" not in up and "RFC822.SIZE" in up:
                         self.send(f"* {seq} FETCH (UID {uid} RFC822.SIZE {len(data)})\r\n".encode())
                         continue
+                    if "BODY" not in up:
+                        self.send(f"* {seq} FETCH (UID {uid} FLAGS ({' '.join(sorted(flags))}))\r\n".encode())
+                        continue
                     body = data[:limit] if limit else data
-                    self.send(f"* {seq} FETCH (UID {uid} FLAGS () INTERNALDATE "
+                    self.send(f"* {seq} FETCH (UID {uid} FLAGS ({' '.join(sorted(flags))}) INTERNALDATE "
                               f"\"20-Oct-2026 10:00:00 +0000\" BODY[]<0> {{{len(body)}}}\r\n"
                               .encode() + body + b")\r\n")
                 print(selected, cmd, spec, items, file=sys.stderr, flush=True)
+            elif cmd == "UID STORE":
+                spec, _, rest = args.partition(" ")
+                op, _, flagspec = rest.partition(" ")
+                changed = re.findall(r"\\\w+", flagspec)
+                with lock:
+                    msgs = folders[selected][2]
+                    uids = parse_set(spec, [m[0] for m in msgs])
+                    touched = []
+                    for i, m in enumerate(msgs):
+                        if m[0] in uids:
+                            (m[2].update if op.startswith("+") else m[2].difference_update)(changed)
+                            touched.append((i + 1, m[2]))
+                for h, f in list(idlers.items()):
+                    if f == selected and h is not self:
+                        for seq, flags in touched:
+                            h.send(f"* {seq} FETCH (FLAGS ({' '.join(sorted(flags))}))\r\n".encode())
+                print(selected, "STORE", spec, op, changed, file=sys.stderr, flush=True)
             elif cmd == "IDLE":
                 self.send(b"+ idling\r\n")
                 idlers[self] = selected

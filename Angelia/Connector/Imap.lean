@@ -4,6 +4,7 @@ import Angelia.Mail.Compose
 import Angelia.Smtp
 import Angelia.OAuth2
 import Std.Sync.Mutex
+import Std.Data.HashSet
 
 /-!
 # E-mail over IMAP
@@ -31,6 +32,14 @@ access tokens are cached until shortly before they expire, and a rotated refresh
 (encrypted) in the database, preferred over the configured one, which stays the fallback. Further:
 `folders` (`["INBOX"]`), `initialSync` (50), `maxBytes` (52428800), `idleMinutes` (5), `pollSeconds`
 (120, without `IDLE`), `transport` (argv, overrides the TLS transport — for tests).
+
+## Read state
+
+Kept in step with the server, both ways (`readSync`, on by default): reading a message here sets
+`\Seen` on it in every folder it is in (`setRead`, by its refs: `uidvalidity:uid:folder`), and
+every sync makes what is read here what is `\Seen` there -- a sync another client's change of
+flags also sets off, through `IDLE`. The first time a folder is synced so, read in either place
+counts as read in both; mail stored before refs existed gets them from its `Message-ID`s.
 
 ## Sent mail, and sending
 
@@ -79,6 +88,8 @@ structure Settings where
   /-- The sent folder by name, for a server that flags none `\Sent`. -/
   sentFolder : Option String
   smtp : Option Smtp
+  /-- Keep read state in step with the server, both ways (`\Seen`). -/
+  readSync : Bool
   initialSync : Nat
   maxBytes : Nat
   idleMinutes : Nat
@@ -170,6 +181,7 @@ def Settings.load (source : String) (dbPath : System.FilePath) (j : Json)
     folders := get "folders" #["INBOX"]
     syncSent := get "syncSent" true
     sentFolder := (j.getObjValAs? String "sentFolder").toOption
+    readSync := get "readSync" true
     initialSync := get "initialSync" 50
     maxBytes := get "maxBytes" defaultMaxBytes
     idleMinutes := get "idleMinutes" 5
@@ -214,11 +226,22 @@ def externalId (folder : String) (uidValidity : Nat) (f : Fetched) : String :=
   | some id => s!"mid:{id}"
   | none => s!"uid:{folder}/{uidValidity}/{f.uid.getD f.seq}"
 
+/-- Where a message is, as a ref (`RawEvent.refs`): what read state is synced by. A message can be
+    in several folders, so it can have several. -/
+def refOf (folder : String) (uidValidity uid : Nat) : String := s!"{uidValidity}:{uid}:{folder}"
+
+/-- The folder, UIDVALIDITY and UID of a ref. -/
+def parseRef (r : String) : Option (String × Nat × Nat) :=
+  match r.splitOn ":" with
+  | v :: u :: rest@(_ :: _) => do return (":".intercalate rest, ← v.toNat?, ← u.toNat?)
+  | _ => none
+
 /-- The raw event of a fetched message; `outgoing` for one from the sent folder. -/
 def toRawEvent (folder : String) (uidValidity maxBytes : Nat) (outgoing : Bool) (f : Fetched) :
     RawEvent :=
   let raw := f.body.getD ""
   { externalId := externalId folder uidValidity f
+    refs := (f.uid.map fun u => #[refOf folder uidValidity u]).getD #[]
     payload := Json.mkObj (([
       ("folder", folder), ("uid", toJson f.uid), ("uidValidity", uidValidity),
       ("flags", toJson f.flags), ("internalDate", toJson f.internalDate),
@@ -261,10 +284,55 @@ def uidSet (uids : Array Nat) : String :=
     | none => #[(u, u)]) #[]
   ",".intercalate (runs.toList.map fun (a, b) => if a == b then toString a else s!"{a}:{b}")
 
+/-- Record where the messages of a folder are (`refOf`), from their `Message-ID`s -- for mail
+    stored before refs were: what read state is then synced by. A thousand at a time, and once
+    per folder (the cursor says when it is done). -/
+def backfillRefs (ctx : ConnectorCtx) (c : Conn) (folder : String) (mb : Conn.Mailbox) :
+    IO Unit := do
+  let mut start := 1
+  while start ≤ mb.exists_ do
+    let stop := min mb.exists_ (start + 999)
+    let fs ← c.fetchMessageIds s!"{start}:{stop}"
+    Db.withTransaction ctx.db do
+      for f in fs do
+        if let some uid := f.uid then
+          Db.insertRefs ctx.db ctx.name (externalId folder mb.uidValidity f)
+            #[refOf folder mb.uidValidity uid]
+    start := stop + 1
+
+/-- Bring read state over from the server: every message up to `lastUid` is read here exactly
+    when it is `\Seen` there. Run on every sync, which a flag changed by another client also
+    sets off (see `Conn.idle`).
+
+    The first time (`union`), read in either place counts as read in both: what was read here
+    before read state was synced is marked `\Seen` on the server rather than made unread here. -/
+def syncSeen (ctx : ConnectorCtx) (c : Conn) (folder : String) (uidValidity lastUid : Nat)
+    (union : Bool := false) : IO Unit := do
+  if lastUid == 0 then return
+  let fs ← c.fetchFlags s!"1:{lastUid}"
+  let ref (f : Fetched) := f.uid.map (refOf folder uidValidity ·)
+  let seen := fs.filter (·.flags.contains "\\Seen") |>.filterMap ref
+  let mut unseen := fs.filter (!·.flags.contains "\\Seen") |>.filterMap ref
+  if union then
+    let readHere ← Db.refsRead ctx.db ctx.name unseen
+    let uids := readHere.filterMap fun r => (parseRef r).map (·.2.2)
+    if !uids.isEmpty then
+      -- Read-write for the change; the next sync examines the folder again.
+      discard <| c.select folder
+      c.storeSeen (uidSet (uids.qsort (· < ·))) true
+      ctx.log s!"{folder}: {uids.size} read here marked read on the server"
+      let marked := readHere.foldl (·.insert ·) ({} : Std.HashSet String)
+      unseen := unseen.filter (!marked.contains ·)
+  let changed ← Db.withTransaction ctx.db do
+    return (← Db.setReadByRefs ctx.db ctx.name seen true) ++
+      (← Db.setReadByRefs ctx.db ctx.name unseen false)
+  if !changed.isEmpty then bumpChanges (some changed)
+
 /-- Fetch everything above the cursor and ingest it, in batches (see `batchBytes`), the cursor
     moving past each batch once it is stored. So a first sync of thousands of messages takes a
     bounded amount of memory, and one interrupted halfway -- the connection dropped, the server
-    restarted -- carries on where it stopped. Returns the number of new events. -/
+    restarted -- carries on where it stopped. Then, with `readSync`, the server's read state.
+    Returns the number of new events. -/
 def syncFolder (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String)
     (outgoing : Bool := false) : IO Nat := do
   let mb ← c.examine folder
@@ -273,6 +341,9 @@ def syncFolder (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String)
     let v ← (j.getObjValAs? Nat "uidValidity").toOption
     let u ← (j.getObjValAs? Nat "lastUid").toOption
     if v == mb.uidValidity then some u else none
+  -- Whether the folder's stored mail has its refs (`backfillRefs`).
+  let mut refsDone := known.isSome &&
+    (cursor.bind (·.getObjValAs? Bool "refs" |>.toOption)).getD false
   let listed ← match known with
     | some lastUid =>
       -- `n:*` always includes the highest UID, even when it is below `n`; drop what we have.
@@ -286,23 +357,33 @@ def syncFolder (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String)
         c.fetchSizes s!"{start}:*" false
   let msgs := (listed.filterMap fun f => f.uid.map (·, f.size.getD s.maxBytes)).qsort (·.1 < ·.1)
   let batches := planBatches msgs batchMessages batchBytes s.maxBytes
-  let cursorAt (lastUid : Nat) :=
-    ctx.setCursor folder (Json.mkObj [("uidValidity", mb.uidValidity), ("lastUid", lastUid)])
-  if batches.isEmpty && known.isNone then cursorAt 0
+  let cursorAt (lastUid : Nat) (refs : Bool) :=
+    ctx.setCursor folder (Json.mkObj [("uidValidity", mb.uidValidity), ("lastUid", lastUid),
+      ("refs", refs)])
+  if batches.isEmpty && known.isNone then cursorAt 0 refsDone
   let mut fresh := 0
   let mut done := 0
+  let mut last := known.getD 0
   for batch in batches do
-    if ← ctx.stopping then break
+    if ← ctx.stopping then return fresh
     let fetched ← c.fetch (uidSet batch) true s.maxBytes
     let events := fetched.map (toRawEvent folder mb.uidValidity s.maxBytes outgoing)
     fresh := fresh + (← ctx.ingest events)
     -- Past the whole batch, a message expunged meanwhile included; and only once the batch is
     -- committed, so a crash in between re-fetches it, which the dedupe absorbs.
-    cursorAt batch.back!
+    last := batch.back!
+    cursorAt last refsDone
     done := done + batch.size
     if batches.size > 1 then
       ctx.log s!"{folder}: {done} of {msgs.size} fetched"
       ctx.health "ok" (some s!"{folder}: syncing, {done} of {msgs.size}")
+  if s.readSync then
+    let first := !refsDone
+    if first then backfillRefs ctx c folder mb
+    syncSeen ctx c folder mb.uidValidity last (union := first)
+    if first then
+      refsDone := true
+      cursorAt last refsDone
   return fresh
 
 /-- Arrange for `IDLE` to end after `minutes`, and for the connection to be killed if the server
@@ -433,6 +514,35 @@ def send (source : SourceConfig) (dbPath : System.FilePath) (d : Draft) (origina
   return { externalId := s!"mid:{messageId}"
            payload := Json.mkObj [("folder", toJson folder), ("flags", toJson #["\\Seen"]),
              ("outgoing", true), ("truncated", false), ("raw", message)] }
+
+/-- A draft a mail account can send: every recipient an address (or a list of them). -/
+def checkDraft (d : Draft) : Except String Unit := do
+  for a in d.to ++ d.cc ++ d.bcc do
+    if (Mail.parseAddressList a).isEmpty then throw s!"not an address: {a}"
+
+/-- Mark messages read (`\Seen`) or unread on the server, in every folder they are in (their
+    refs), a folder at a time; a ref from before a `UIDVALIDITY` reset no longer names the
+    message, and is skipped. -/
+def setRead (source : SourceConfig) (dbPath : System.FilePath) (targets : Array Db.ReadTarget)
+    (read : Bool) : IO Unit := do
+  let s ← Settings.load source.name dbPath source.settings (checkCredentials := false)
+  if !s.readSync then return
+  let places := targets.flatMap (·.refs) |>.filterMap parseRef
+  if places.isEmpty then return
+  let folders := places.foldl (fun (fs : Array String) (f, _, _) =>
+    if fs.contains f then fs else fs.push f) #[]
+  let c ← Conn.open s.transport
+  try
+    c.login (← s.credentials)
+    for folder in folders do
+      let mb ← c.select folder
+      let uids := places.filterMap fun (f, v, u) =>
+        if f == folder && v == mb.uidValidity then some u else none
+      if !uids.isEmpty then c.storeSeen (uidSet (uids.qsort (· < ·))) read
+    c.logout
+  catch e =>
+    c.close
+    throw e
 
 /-- The prefilled reply to a mail, from its raw payload: to its sender (or `Reply-To`), and with
     `all` to its other recipients too, never to the account itself. -/

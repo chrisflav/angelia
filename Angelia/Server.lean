@@ -437,6 +437,9 @@ def patchNotifications (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ApiRe
   let starred ← field? j "starred"
   let changed ← ctx.dbM fun db => Db.setFlags db scope ids read archived starred
   liftIO (bumpChanges (some changed))
+  -- Read here, read where it came from.
+  if let some r := read then
+    ctx.dbM fun db => Connector.writeBackRead ctx.config.sources ctx.config.dbPath db changed r
   ok (Json.mkObj [("updated", changed.size)])
 
 /-- Attach or detach a label. Under a label scope only the scope's own labels can be touched;
@@ -563,8 +566,9 @@ def replyDraft (ctx : AppContext) (scope : Scope) (id : Int) (all : Bool) : ApiM
     | fail (.badRequest "this notification cannot be answered")
   pure d
 
-/-- A draft from a request body, each field taken from `base` where the body leaves it out. Every
-    address must look like one, and nothing may carry a line break into a header. -/
+/-- A draft from a request body, each field taken from `base` where the body leaves it out. Whether
+    its recipients are ones the source can send to is the source's to say (`Kind.checkDraft`);
+    here, only that there is one, and that nothing carries a line break into a header. -/
 def draftFrom (j : Json) (base : Draft := {}) : ApiM Draft := do
   let d : Draft := {
     to := (← field? j "to").getD base.to, cc := (← field? j "cc").getD base.cc
@@ -574,8 +578,8 @@ def draftFrom (j : Json) (base : Draft := {}) : ApiM Draft := do
   let addrs := d.to ++ d.cc ++ d.bcc
   if addrs.isEmpty then fail (.badRequest "a message needs a recipient ('to', 'cc' or 'bcc')")
   for a in addrs do
-    if !a.contains '@' || a.any (fun c => c == '\r' || c == '\n') then
-      fail (.badRequest s!"not an address: {a}")
+    if a.trimAscii.isEmpty || a.any (fun c => c == '\r' || c == '\n') then
+      fail (.badRequest s!"not a recipient: {a}")
   if d.subject.any (fun c => c == '\r' || c == '\n') then
     fail (.badRequest "the subject cannot contain a line break")
   pure d
@@ -583,6 +587,7 @@ def draftFrom (j : Json) (base : Draft := {}) : ApiM Draft := do
 /-- Send through a source, store what was sent, and answer with its notification. -/
 def sendAndStore (ctx : AppContext) (source : SourceConfig) (kind : Connector.Kind) (d : Draft)
     (original : Option Json) : ApiM ApiResponse := do
+  if let .error e := kind.checkDraft d then fail (.badRequest e)
   -- Not under the database lock: talking to a mail server takes seconds.
   let ev ← match ← liftIO ((kind.send source ctx.config.dbPath d original).toBaseIO) with
     | .ok ev => pure ev

@@ -179,7 +179,8 @@ def Response.fetch? (r : Response) : Option Fetched := do
     else if key == "FLAGS" then f := { f with flags := (v.list?.getD #[]).filterMap Value.text? }
     else if key == "INTERNALDATE" then f := { f with internalDate := v.text? }
     else if key == "RFC822.SIZE" then f := { f with size := v.nat? }
-    else if key.startsWith "BODY[]" || key == "RFC822" then f := { f with body := v.text? }
+    -- `BODY[]`, `BODY[]<0>`, or a part of the header (`BODY[HEADER.FIELDS (MESSAGE-ID)]`).
+    else if key.startsWith "BODY[" || key == "RFC822" then f := { f with body := v.text? }
     i := i + 2
   return f
 

@@ -49,6 +49,9 @@ structure ConnectorCtx where
   normalize : Normalizer
   /-- Set when the server is shutting down. -/
   stop : IO.Ref Bool
+  /-- Called with the notifications a rule marked read as they arrived, so the source is told
+      too (`Connector.writeBackRead`); otherwise the next sync would mark them unread again. -/
+  markedRead : Array Int → IO Unit := fun _ => pure ()
 
 namespace ConnectorCtx
 
@@ -70,8 +73,11 @@ def ingest (c : ConnectorCtx) (events : Array RawEvent) : IO Nat := do
   let now ← nowSeconds
   let rules ← Db.listRules c.db
   let mut prepared := #[]
+  let mut known := #[]
   for ev in events do
-    if ← Db.rawExists c.db c.name ev.externalId then continue
+    if ← Db.rawExists c.db c.name ev.externalId then
+      known := known.push ev
+      continue
     let raw ← Db.prepareRaw c.name ev
     let derived ← match c.normalize ev.payload with
       | .error e => pure (Except.error e)
@@ -79,11 +85,19 @@ def ingest (c : ConnectorCtx) (events : Array RawEvent) : IO Nat := do
         let o := evaluate rules c.name n
         pure (.ok (n, o, ← Db.prepareNotification c.name ev.externalId n))
     prepared := prepared.push (ev, raw, derived)
-  if prepared.isEmpty then return 0
-  let (fresh, ids) ← Db.withTransaction c.db do
+  -- Refs are recorded for what is already stored too: one more place the message is.
+  if prepared.isEmpty then
+    if known.any (!·.refs.isEmpty) then
+      Db.withTransaction c.db do
+        for ev in known do Db.insertRefs c.db c.name ev.externalId ev.refs
+    return 0
+  let (fresh, ids, ruleRead) ← Db.withTransaction c.db do
     let mut fresh := 0
     let mut ids := #[]
+    let mut ruleRead := #[]
+    for ev in known do Db.insertRefs c.db c.name ev.externalId ev.refs
     for (ev, raw, derived) in prepared do
+      Db.insertRefs c.db c.name ev.externalId ev.refs
       let some rawId ← Db.insertPrepared c.db c.name raw now | continue
       fresh := fresh + 1
       match derived with
@@ -92,10 +106,12 @@ def ingest (c : ConnectorCtx) (events : Array RawEvent) : IO Nat := do
         let id ← Db.upsertPrepared c.db rawId c.name pn now (n.read || o.markRead) o.archive
         Db.applyOutcomeLabels c.db id o
         ids := ids.push id
-    return (fresh, ids)
+        if o.markRead && !n.read then ruleRead := ruleRead.push id
+    return (fresh, ids, ruleRead)
   if fresh > 0 then
     Db.countEvents c.db c.name fresh
     bumpChanges (some ids)
+  if !ruleRead.isEmpty then c.markedRead ruleRead
   return fresh
 
 def getCursor (c : ConnectorCtx) (key : String) : IO (Option Json) := Db.getCursor c.db c.name key

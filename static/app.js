@@ -506,6 +506,16 @@ async function composeDialog({ reply, all } = {}) {
   const subject = h("input", { value: draft.subject });
   const body = h("textarea", { rows: 14 });
   body.value = draft.body;
+  // A chat has channels and topics where mail has addresses and subjects; the hints follow the source.
+  const subjectRow = row("Subject", subject);
+  const hint = () => {
+    const kind = state.sources.configured.find((s) => s.name === from.value)?.kind;
+    const chat = kind === "zulip";
+    to.placeholder = chat ? "#channel, or name@example.org, \u2026" : "name@example.org, \u2026";
+    subjectRow.querySelector(".form-label").textContent = chat ? "Topic" : "Subject";
+  };
+  from.addEventListener("change", hint);
+  hint();
   const error = h("p", { class: "error", role: "alert" });
   const sendButton = h("button", { class: "primary" }, "Send");
   const dlg = openDialog(reply ? (all ? "Reply all" : "Reply") : "New message", (close) => {
@@ -536,7 +546,7 @@ async function composeDialog({ reply, all } = {}) {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendButton.click();
     });
     return [
-      row("From", from), row("To", to), row("Cc", cc), row("Bcc", bcc), row("Subject", subject),
+      row("From", from), row("To", to), row("Cc", cc), row("Bcc", bcc), subjectRow,
       body, error,
       h("div", { class: "buttons end" }, h("button", { onclick: close }, "Cancel"), sendButton),
     ];

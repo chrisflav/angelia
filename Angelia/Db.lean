@@ -149,6 +149,17 @@ def schemaSql : String := "
     last_used INTEGER
   );
 
+  -- The other names a source knows an event by (`RawEvent.refs`), such as an IMAP message's UID
+  -- in each folder it is in, for syncing read state. `external_id` is the keyed hash, as in
+  -- `raw_event`; a ref says no more than where a message is.
+  CREATE TABLE IF NOT EXISTS ref (
+    source TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    PRIMARY KEY (source, ref)
+  );
+  CREATE INDEX IF NOT EXISTS ref_event ON ref (source, external_id);
+
   -- Small facts about the database itself, such as which normalisers derived its notifications.
   CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -253,6 +264,81 @@ def notificationIdOf (db : Conn) (source externalId : String) : IO (Option Int) 
   let rows ← (← db query!"SELECT id FROM notification WHERE source = {source}
     AND external_id = {kid}" as Int64).toArray
   return rows[0]?.map (·.toInt)
+
+/-! ## Read state, kept in step with the sources
+
+Reading a notification here marks it read where it came from, and the other way round. Each
+source says what it knows a message by: Zulip a message id (the external id), GitHub a thread
+(the thread key), IMAP a UID in each folder (a ref). -/
+
+/-- Record the refs of an event (`RawEvent.refs`), also for one already stored: the same message
+    found in a second folder is one more place to keep its read state in step with. -/
+def insertRefs (db : Conn) (source externalId : String) (refs : Array String) : IO Unit := do
+  if refs.isEmpty then return
+  let kid := Vault.keyedId (← Vault.keys) source externalId
+  for r in refs do
+    db exec!"INSERT INTO ref (source, ref, external_id) VALUES ({source}, {r}, {kid})
+      ON CONFLICT (source, ref) DO UPDATE SET external_id = excluded.external_id"
+
+/-- Set `read` on the notifications of `source` known by one of `refs`, where it differs.
+    Returns the ids changed. -/
+def setReadByRefs (db : Conn) (source : String) (refs : Array String) (read : Bool) :
+    IO (Array Int) := do
+  if refs.isEmpty then return #[]
+  let list := (toJson refs).compress
+  let rows ← (← db query!"UPDATE notification SET read = {read}
+    WHERE source = {source} AND read != {read} AND outgoing = 0
+      AND external_id IN (SELECT external_id FROM ref
+      WHERE source = {source} AND ref IN (SELECT value FROM json_each({list})))
+    RETURNING id" as Int64).toArray
+  return rows.map (·.toInt)
+
+/-- Those of `refs` whose notification is read here. -/
+def refsRead (db : Conn) (source : String) (refs : Array String) : IO (Array String) := do
+  if refs.isEmpty then return #[]
+  let list := (toJson refs).compress
+  (← db query!"SELECT r.ref FROM ref r JOIN notification n
+      ON n.source = r.source AND n.external_id = r.external_id
+    WHERE r.source = {source} AND n.read = 1 AND r.ref IN (SELECT value FROM json_each({list}))"
+    as String).toArray
+
+/-- Set `read` on the notifications of `source` derived from these external ids, where it
+    differs. Returns the ids changed. -/
+def setReadByExternalIds (db : Conn) (source : String) (externalIds : Array String)
+    (read : Bool) : IO (Array Int) := do
+  if externalIds.isEmpty then return #[]
+  let k ← Vault.keys
+  let list := (toJson (externalIds.map (Vault.keyedId k source))).compress
+  let rows ← (← db query!"UPDATE notification SET read = {read}
+    WHERE source = {source} AND read != {read} AND outgoing = 0
+      AND external_id IN (SELECT value FROM json_each({list}))
+    RETURNING id" as Int64).toArray
+  return rows.map (·.toInt)
+
+/-- Make a source's read state the source's own: unread exactly the notifications derived from
+    `unread` (external ids), read every other one -- for a source that can say everything it
+    holds unread (Zulip, on connecting). Sent ones are read anyway. Returns the ids changed. -/
+def reconcileRead (db : Conn) (source : String) (unread : Array String) : IO (Array Int) := do
+  let k ← Vault.keys
+  let list := (toJson (unread.map (Vault.keyedId k source))).compress
+  let rows ← (← db query!"UPDATE notification
+    SET read = CASE WHEN external_id IN (SELECT value FROM json_each({list})) THEN 0 ELSE 1 END
+    WHERE source = {source} AND outgoing = 0
+      AND read != CASE WHEN external_id IN (SELECT value FROM json_each({list})) THEN 0 ELSE 1 END
+    RETURNING id" as Int64).toArray
+  return rows.map (·.toInt)
+
+/-- Mark read the unread notifications of `source` whose thread is not among `threads` (thread
+    keys): for a source that lists the threads still unread (GitHub). Returns the ids changed. -/
+def markReadExceptThreads (db : Conn) (source : String) (threads : Array String) :
+    IO (Array Int) := do
+  let k ← Vault.keys
+  let list := (toJson (threads.map (Vault.keyedId k source))).compress
+  let rows ← (← db query!"UPDATE notification SET read = 1
+    WHERE source = {source} AND read = 0 AND outgoing = 0
+      AND (thread_key IS NULL OR thread_key NOT IN (SELECT value FROM json_each({list})))
+    RETURNING id" as Int64).toArray
+  return rows.map (·.toInt)
 
 /-- Whether a raw event is already stored. Lets a connector skip enriching events it has. -/
 def rawExists (db : Conn) (source externalId : String) : IO Bool := do
@@ -469,6 +555,29 @@ where
       if rows.size < pageSize || out.size ≥ limit then break
       f := { f with before := rows.back?.map fun r => (r.time.toInt, r.id.toInt) }
     return out
+
+/-- What a source knows a notification by, to be told it was read (see `Db.insertRefs`). -/
+structure ReadTarget where
+  source : String
+  externalId : String
+  /-- In the clear, as the source gave it. -/
+  threadKey : Option String
+  refs : Array String
+deriving Inhabited, Repr
+
+/-- The read targets of these notifications. Decrypts only their content, never a raw event:
+    what a source needs to be told is there or in the refs. -/
+def readTargets (db : Conn) (ids : Array Int) : IO (Array ReadTarget) := do
+  let k ← Vault.keys
+  ids.filterMapM fun id => do
+    let rows ← (← db query!"SELECT n.id, n.source, n.external_id, n.kind, n.thread_key, n.content,
+        n.sent_at, n.received_at, n.read, n.archived, n.starred, NULL, n.received_at
+      FROM notification n WHERE n.id = {i64 id}" as NotificationRow).toArray
+    let some r := rows[0]? | return none
+    let (externalId, data) ← r.decrypt k
+    let refs ← (← db query!"SELECT ref FROM ref WHERE source = {r.source}
+      AND external_id = {r.keyedId}" as String).toArray
+    return some { source := r.source, externalId, threadKey := data.threadKey, refs }
 
 /-- A notification, if it exists and is visible under `scope`. -/
 def getNotification (db : Conn) (scope : Scope) (id : Int) : IO (Option Notification) := do
