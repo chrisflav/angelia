@@ -303,9 +303,22 @@ def Response.list? (r : Response) : Option (List String × String) := do
   let name ← vs[3]? >>= Value.text?
   return (attrs, decodeMailbox name)
 
-/-- The mailbox flagged `\Sent` (RFC 6154), from `LIST` responses. -/
-def sentMailbox? (listed : Array (List String × String)) : Option String :=
+/-- The mailbox flagged with a special use (RFC 6154), such as `\Sent` or `\Drafts`, from `LIST`
+    responses. -/
+def specialUseMailbox? (use : String) (listed : Array (List String × String)) : Option String :=
   listed.findSome? fun (attrs, name) =>
-    if attrs.any (·.toLower == "\\sent") then some name else none
+    if attrs.any (·.toLower == use.toLower) then some name else none
+
+/-- The mailbox flagged `\Sent` (RFC 6154), from `LIST` responses. -/
+def sentMailbox? : Array (List String × String) → Option String := specialUseMailbox? "\\Sent"
+
+/-- The mailbox flagged `\Drafts` (RFC 6154), from `LIST` responses. -/
+def draftsMailbox? : Array (List String × String) → Option String := specialUseMailbox? "\\Drafts"
+
+/-- The numbers of `* SEARCH 3 17 42`. -/
+def Response.search? (r : Response) : Option (Array Nat) := do
+  let vs ← r.untagged?
+  guard ((vs[0]? >>= Value.text?).map String.toUpper == some "SEARCH")
+  return (vs.extract 1).filterMap Value.nat?
 
 end Angelia.Imap

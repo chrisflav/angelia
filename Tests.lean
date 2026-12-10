@@ -3,9 +3,9 @@ import Angelia
 /-!
 # Tests
 
-Pure-function tests over recorded or hand-written protocol data, and the IMAP connector against
-`test/fake_imap.py` (which needs `python3` and `nc`) with a database in a temporary directory.
-`lake test` runs them, from the repository's root.
+Pure-function tests over recorded or hand-written protocol data, and end-to-end tests against
+the fake servers in `test/` (which need `python3` and `nc`), the IMAP connector's with a database
+in a temporary directory. `lake test` runs them, from the repository's root.
 -/
 
 open Lean Angelia Angelia.Mail Angelia.Imap Angelia.SecondFactor
@@ -755,6 +755,287 @@ def secondFactorCryptoTests (s : Suite) : IO Unit := do
   s.check "assertion with a flipped byte is refused"
     (verifyAssertion rp "bG9naW4tY2hhbGxlbmdl" cred cd (auth.set! 36 6) asig matches .error _)
 
+/-! ## Drafts -/
+
+def draftTests (s : Suite) : IO Unit := do
+  IO.println "drafts"
+  s.check "valid address" (validAddress "ann.example+x@mail.example.org")
+  s.check "address literal" (validAddress "a@[192.0.2.1]")
+  s.check "no domain" (!validAddress "ann@")
+  s.check "two @" (!validAddress "a@b@c.org")
+  s.check "empty label" (!validAddress "a@b..org")
+  s.check "dot at the end of the local part" (!validAddress "a.@b.org")
+  s.check "hyphen at a label's end" (!validAddress "a@b-.org")
+  s.eq "address list checked" ((checkAddressList "\"Doe, Jane\" <jane@x.org>, bob@y.org").toOption.map
+      (·.map (·.addr))) (some #["jane@x.org", "bob@y.org"])
+  s.check "one bad address in a list is an error"
+    (checkAddressList "jane@x.org, not an address" matches .error _)
+  s.check "a bad domain in brackets is an error" (checkAddressList "Ann <ann@exa mple.org>" matches .error _)
+  s.check "imap: a list with garbage is refused"
+    (Connector.ImapSource.checkDraft { to := #["a@b.org, garbage"] } matches .error _)
+  s.check "content type" (validContentType "application/pdf" && validContentType "image/svg+xml")
+  s.check "content type with parameters is refused" (!validContentType "text/plain; charset=utf-8")
+  s.check "content type with a line break is refused" (!validContentType "text/plain\r\nBcc: x@y.org")
+  s.check "base64" (Server.isBase64 "aGVs\r\nbG8gd29y\r\nbGQ=" && Server.isBase64 "")
+  s.check "not base64" (!Server.isBase64 "hello world" && !Server.isBase64 "aGk" && !Server.isBase64 "a===")
+  s.check "padding only at the end" (!Server.isBase64 "aG==aGk=" && !Server.isBase64 "a=b=")
+  s.eq "base64 sizes" (#["", "aGk=", "aGVsbG8=", "aGVs\r\nbG8gd29y\r\nbGQ=", "aGVsbG8hIQ=="].map
+    Server.base64Size?) #[some 0, some 2, some 5, some 11, some 7]
+  s.eq "file name, ASCII" (fileParam "filename" "a \"b\".txt") "filename=\"a \\\"b\\\".txt\""
+  s.eq "file name, UTF-8 (RFC 2231)" (fileParam "filename" "Prüfung 1.pdf")
+    "filename*=UTF-8''Pr%C3%BCfung%201.pdf"
+  s.eq "file name, line breaks dropped" (fileParam "name" "a\r\nb") "name=\"ab\""
+  let big := ByteArray.mk ((List.range 200).toArray.map (·.toUInt8))
+  s.check "base64 lines of at most 76" ((base64Lines big).splitOn "\r\n" |>.all (·.length ≤ 76))
+  s.eq "base64 lines decode back" (base64Decode (base64Lines big)).toList big.toList
+  for n in [0, 1, 2, 3, 56, 57, 58, 114, 1000] do
+    let b := ByteArray.mk ((List.range n).toArray.map (fun i => (i * 7 + 3).toUInt8))
+    let enc := base64Lines b
+    s.eq s!"base64 lines, {n} bytes: as one line" (enc.replace "\r\n" "") (Imap.base64Encode b)
+    s.check s!"base64 lines, {n} bytes: 76 a line" ((enc.splitOn "\r\n").dropLast.all (·.length == 76))
+  -- A draft with Bcc and attachments, written and read back.
+  let (inReplyTo, references) := replyThreading toAnswer
+  let envelope : Envelope := {
+    «from» := { name := "Jürgen", addr := "me@example.org" }, date := 1792497787
+    messageId := "d1@example.org", inReplyTo, references, keepBcc := true }
+  let d : Draft := { to := #["Ann <ann@example.org>"], bcc := #["hidden@example.org"]
+                     subject := "Grüße – Entwurf", body := "Hallo\nWelt" }
+  let raw := compose envelope d #[
+    { filename := "Prüfung.pdf", contentType := "application/pdf", data := "hello world".toUTF8 },
+    { filename := "data.bin", data := ByteArray.mk #[0, 0xff, 0x0d, 0x0a] }]
+  s.check "the draft is ASCII" (raw.all fun (c : Char) => c.toNat < 128)
+  let hs := parseHeaders (splitHeaderBody raw).1
+  s.eq "draft keeps Bcc" (hs.get? "bcc") (some "hidden@example.org")
+  s.eq "draft from, encoded" ((parseMessage raw).from) "Jürgen <me@example.org>"
+  s.eq "draft in reply to" (hs.get? "in-reply-to") (some "<q@example.org>")
+  s.eq "draft references" (hs.get? "references") (some "<root@example.org> <q@example.org>")
+  let m := parseMessage raw
+  s.eq "draft subject decodes" m.subject "Grüße – Entwurf"
+  s.eq "draft text" m.text "Hallo\nWelt"
+  s.eq "draft attachments" (m.attachments.map fun a => (a.name, a.mime, a.size))
+    #[("Prüfung.pdf", "application/pdf", 11), ("data.bin", "application/octet-stream", 4)]
+  s.eq "draft attachment content" ((attachmentAt raw 1).map (·.2.toList)) (some [0, 0xff, 0x0d, 0x0a])
+  s.eq "sent mail still has no Bcc" ((parseHeaders (splitHeaderBody
+    (compose { envelope with keepBcc := false } d)).1).get? "bcc") none
+  s.eq "a draft without recipients has no To" ((parseHeaders (splitHeaderBody
+    (compose envelope { subject := "x" })).1).get? "to") none
+  let listed := #[
+    Response.list? #[.text "* LIST (\\HasNoChildren \\Sent) \"/\" Sent"],
+    Response.list? #[.text "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Entw&APw-rfe\""]].filterMap id
+  s.eq "the drafts folder" (draftsMailbox? listed) (some "Entwürfe")
+  s.eq "search response" (Response.search? #[.text "* SEARCH 3 17 42"]) (some #[3, 17, 42])
+  s.eq "empty search response" (Response.search? #[.text "* SEARCH"]) (some #[])
+  let scope (j : Json) := (fromJson? j : Except String Scope).toOption.map (·.drafts)
+  s.eq "scope: drafts off by default" (scope (Json.mkObj [])) (some false)
+  s.eq "scope: send does not give drafts" (scope (Json.mkObj [("send", true)])) (some false)
+  s.eq "scope: drafts" (scope (Json.mkObj [("drafts", true)])) (some true)
+
+/-- Run a fake IMAP server (`test/fake_imap.py`) serving `dir` on `port`, with `args`, for `act`,
+    which gets the connector's `transport` to it. -/
+def withFakeImapOn (dir : System.FilePath) (port : Nat) (args : Array String)
+    (act : Array String → IO α) : IO α := do
+  let child ← IO.Process.spawn {
+    cmd := "python3",
+    args := #["test/fake_imap.py", dir.toString, toString port] ++ args,
+    stdin := .null, stdout := .null, stderr := .null }
+  let transport := #["nc", "127.0.0.1", toString port]
+  try
+    -- Up, and has read the directory.
+    for _ in [0:50] do
+      IO.sleep 100
+      let ok ← (do
+        let c ← Conn.open (.command transport)
+        c.logout : IO Unit).toBaseIO
+      if ok matches .ok _ then break
+    IO.sleep 500
+    act transport
+  finally
+    child.kill
+    discard child.wait
+
+/-- Run a fake IMAP server on `port`, serving an empty directory, for `act`. -/
+def withFakeImap (port : Nat) (args : Array String) (act : IO α) : IO α := do
+  let dir ← IO.FS.createTempDir
+  try withFakeImapOn dir port args fun _ => act
+  finally IO.FS.removeDirAll dir
+
+def imapSource (port : Nat) (extra : List (String × Json) := []) : SourceConfig :=
+  { name := "mail", kind := "imap", settings := Json.mkObj ([("kind", Json.str "imap"),
+      ("username", Json.str "me@example.org"), ("password", Json.str "x"),
+      ("displayName", Json.str "Me"),
+      ("transport", toJson #["nc", "127.0.0.1", toString port])] ++ extra) }
+
+/-- The messages of a folder on the fake server, with their flags. -/
+def folderContents (port : Nat) (folder : String) : IO (Array Fetched) := do
+  let c ← Conn.open (.command #["nc", "127.0.0.1", toString port])
+  c.login (.password "me@example.org" "x")
+  let mb ← c.select folder
+  let fs ← if mb.exists_ == 0 then pure #[] else c.fetch "1:*" false 1000000
+  c.logout
+  return fs
+
+def apiRequest (ctx : Server.AppContext) (token : String) (method : Std.Http.Method)
+    (path : List String) (body : String := "") : IO Server.ApiResponse :=
+  Server.runApi ctx { method, segments := path, query := fun _ => none, body
+                      header := fun h => if h == "authorization" then some s!"Bearer {token}" else none }
+
+def draftImapTests (s : Suite) : IO Unit := do
+  IO.println "drafts over IMAP"
+  let port := 11931
+  withFakeImap port #[] do
+    let src := imapSource port
+    let saved ← Connector.ImapSource.saveDraft src "unused.sqlite"
+      { to := #["Ann <ann@example.org>"], subject := "Re: x", body := "Ja" }
+      #[{ filename := "a.txt", contentType := "text/plain", data := "hi".toUTF8 }]
+      (some (Json.mkObj [("raw", toAnswer)]))
+    s.eq "stored in the \\Drafts folder" saved.folder "Entwürfe"
+    let fs ← folderContents port "Entwürfe"
+    s.eq "one draft" fs.size 1
+    s.check "flagged \\Draft" (fs.all (·.flags.contains "\\Draft")) s!"{fs.map (·.flags)}"
+    let raw := (fs[0]?.bind (·.body)).getD ""
+    s.eq "its Message-ID" (messageIdOf raw) (some saved.messageId)
+    s.eq "in reply to the original" ((parseHeaders (splitHeaderBody raw).1).get? "in-reply-to")
+      (some "<q@example.org>")
+    s.eq "nothing in Sent" (← folderContents port "Sent").size 0
+    -- A message that is not a draft, with the same Message-ID: never deleted.
+    let c ← Conn.open (.command #["nc", "127.0.0.1", toString port])
+    c.login (.password "me@example.org" "x")
+    c.append "Entwürfe" raw "\\Seen"
+    -- One the user's mail program marked deleted and has not expunged: never expunged by us.
+    c.append "Entwürfe" "Subject: mine\r\n\r\nx\r\n" "\\Seen \\Deleted"
+    c.logout
+    s.eq "deleted" (← Connector.ImapSource.deleteDraft src "unused.sqlite" saved.messageId saved.folder)
+      .removed
+    let left ← folderContents port "Entwürfe"
+    s.eq "only the draft is gone" (left.map (·.flags.qsort (· < ·))) #[#["\\Seen"], #["\\Deleted", "\\Seen"]]
+    s.eq "deleted again: gone already"
+      (← Connector.ImapSource.deleteDraft src "unused.sqlite" saved.messageId saved.folder) .gone
+  withFakeImap (port + 1) #["unflagged-drafts"] do
+    let saved ← Connector.ImapSource.saveDraft (imapSource (port + 1)
+      [("draftsFolder", "Brouillons")]) "unused.sqlite" { subject := "x" } #[] none
+    s.eq "no \\Drafts: the configured folder" saved.folder "Brouillons"
+    s.eq "stored there" (← folderContents (port + 1) "Brouillons").size 1
+    let r ← (Connector.ImapSource.saveDraft (imapSource (port + 1)) "unused.sqlite" {} #[] none).toBaseIO
+    s.check "no drafts folder at all: an error" (r matches .error _)
+  -- A server without UIDPLUS: its only EXPUNGE would take everything marked deleted with it.
+  withFakeImap (port + 3) #["no-uidplus"] do
+    let src := imapSource (port + 3)
+    let saved ← Connector.ImapSource.saveDraft src "unused.sqlite" { subject := "x" } #[] none
+    let c ← Conn.open (.command #["nc", "127.0.0.1", toString (port + 3)])
+    c.login (.password "me@example.org" "x")
+    c.append "Entwürfe" "Subject: mine\r\n\r\nx\r\n" "\\Seen \\Deleted"
+    c.logout
+    s.eq "no UIDPLUS: only marked deleted"
+      (← Connector.ImapSource.deleteDraft src "unused.sqlite" saved.messageId saved.folder) .marked
+    let left ← folderContents (port + 3) "Entwürfe"
+    s.eq "no UIDPLUS: nothing expunged" left.size 2
+    s.check "no UIDPLUS: the draft flagged \\Deleted"
+      (left.any fun f => f.flags.contains "\\Draft" && f.flags.contains "\\Deleted") s!"{left.map (·.flags)}"
+    s.check "no UIDPLUS: the user's own deleted message is still there"
+      (left.any fun f => !f.flags.contains "\\Draft" && f.flags.contains "\\Deleted") s!"{left.map (·.flags)}"
+  -- Through the API, with tokens.
+  IO.println "drafts API"
+  withFakeImap (port + 2) #[] do
+    let dir ← IO.FS.createTempDir
+    let dbPath := dir / "test.sqlite"
+    Vault.install (← IO.getRandomBytes 32)
+    let db ← Db.connect dbPath
+    Db.migrate db
+    let src := imapSource (port + 2)
+    let other : SourceConfig := { name := "gh", kind := "github", settings := Json.mkObj [] }
+    let ctx : Server.AppContext := {
+      config := { dbPath, sources := #[src, other], maxAttachmentBytes := 8
+                  maxTotalAttachmentBytes := 12 }, db := ← Std.Mutex.new db
+      onUnlock := pure (), loginLock := ← Std.Mutex.new (), pending := ← IO.mkRef #[] }
+    let cctx : ConnectorCtx := { source := src, dbPath, db, normalize := Connector.ImapSource.normalize
+                                 stop := ← IO.mkRef false }
+    discard <| cctx.ingest #[{ externalId := "mid:q@example.org"
+                               payload := Json.mkObj [("raw", toAnswer), ("folder", "INBOX")] }]
+    let some nid ← Db.notificationIdOf db "mail" "mid:q@example.org"
+      | s.check "notification stored" false
+    let token (scope : Scope) : IO String := do
+      let t := "agl_" ++ (← randomToken 16)
+      discard <| Db.createToken db "t" (Crypto.sha256Hex t) scope
+      return t
+    let drafter ← token { drafts := true }
+    let drafter2 ← token { drafts := true }
+    let sender ← token { send := true }
+    let elsewhere ← token { drafts := true, sources := some #["gh"] }
+    let body := (Json.mkObj [("in_reply_to", nid), ("body", "Gerne.\n"),
+      ("attachments", toJson #[Json.mkObj [("filename", "plan.txt"), ("contentType", "text/plain"),
+        ("content", "aGVsbG8=")]])]).compress
+    let path := ["sources", "mail", "drafts"]
+    s.eq "send-only token may not create drafts"
+      (← apiRequest ctx sender .post path body).status .forbidden
+    s.eq "drafts token may not send"
+      (← apiRequest ctx drafter .post ["sources", "mail", "messages"] "{\"to\":[\"a@b.org\"]}").status
+      .forbidden
+    s.eq "drafts token may not reply"
+      (← apiRequest ctx drafter .post ["notifications", toString nid, "reply"] "{}").status .forbidden
+    s.eq "a source out of scope is unknown"
+      (← apiRequest ctx elsewhere .post path body).status .notFound
+    s.eq "a source that cannot keep drafts"
+      (← apiRequest ctx elsewhere .post ["sources", "gh", "drafts"] "{}").status .badRequest
+    s.eq "a bad address is refused"
+      (← apiRequest ctx drafter .post path "{\"to\":[\"ann@example.org, nope\"]}").status .badRequest
+    s.eq "bad base64 is refused" (← apiRequest ctx drafter .post path
+      "{\"attachments\":[{\"filename\":\"a\",\"content\":\"not base64!\"}]}").status .badRequest
+    s.eq "a header in a content type is refused" (← apiRequest ctx drafter .post path
+      "{\"attachments\":[{\"filename\":\"a\",\"contentType\":\"text/plain\\r\\nBcc: x@y.org\",\"content\":\"\"}]}").status
+      .badRequest
+    let file (content : String) := Json.mkObj [("filename", "f"), ("content", content)]
+    let withFiles (fs : Array Json) := (Json.mkObj [("to", toJson #["a@b.org"]),
+      ("attachments", toJson fs)]).compress
+    let big ← apiRequest ctx drafter .post path (withFiles #[file "aGVsbG8gd29ybGQ="])
+    s.eq "a file over the limit: 413" big.status .payloadTooLarge
+    s.check "a file over the limit: says so"
+      ((((big.body.getObjValAs? String "error").toOption.getD "").splitOn "at most 8 bytes").length == 2)
+      big.body.compress
+    s.eq "files over the limit together: 413" (← apiRequest ctx drafter .post path
+      (withFiles #[file "aGVsbG8=", file "aGVsbG8=", file "aGVsbG8="])).status .payloadTooLarge
+    s.eq "the limits leave nothing stored" (← folderContents (port + 2) "Entwürfe").size 0
+    let r ← apiRequest ctx drafter .post path body
+    s.eq "created" r.status .created
+    s.eq "subject from the original" (r.body.getObjValAs? String "subject").toOption
+      (some "Re: Treffen am Freitag")
+    s.eq "to the original's Reply-To" (r.body.getObjValAs? (Array String) "to").toOption
+      (some #["list@example.org"])
+    s.eq "in reply to" (r.body.getObjValAs? Int "inReplyTo").toOption (some nid)
+    let id := (r.body.getObjValAs? Int "id").toOption.getD 0
+    let fs ← folderContents (port + 2) "Entwürfe"
+    let raw := (fs[0]?.bind (·.body)).getD ""
+    let m := parseMessage raw
+    s.check "body, then the original quoted"
+      (m.text.startsWith "Gerne.\n" && (m.text.splitOn "> Passt 15 Uhr?").length == 2) m.text
+    s.eq "threaded" m.threadKey (some "root@example.org")
+    s.eq "the attachment" ((attachmentAt raw 0).map fun (a, b) => (a.name, String.fromUTF8? b))
+      (some ("plan.txt", some "hello"))
+    s.eq "nothing sent" (← folderContents (port + 2) "Sent").size 0
+    let r2 ← apiRequest ctx drafter .post path
+      (Json.mkObj [("in_reply_to", nid), ("quote", false), ("body", "Kurz."), ("subject", "Eigener")]).compress
+    s.eq "unquoted: created" r2.status .created
+    let m2 := parseMessage (((← folderContents (port + 2) "Entwürfe")[1]?.bind (·.body)).getD "")
+    s.eq "unquoted: just the body" m2.text "Kurz."
+    s.eq "unquoted: own subject" m2.subject "Eigener"
+    let l ← apiRequest ctx drafter .get path
+    s.eq "listed, newest first" ((l.body.getArr?.toOption.getD #[]).map (·.getObjValAs? Int "id" |>.toOption))
+      #[(r2.body.getObjValAs? Int "id").toOption, some id]
+    s.eq "another token sees none of them"
+      ((← apiRequest ctx drafter2 .get path).body.getArr?.toOption.map (·.size)) (some 0)
+    s.eq "another token cannot delete them"
+      (← apiRequest ctx drafter2 .delete (path ++ [toString id])).status .notFound
+    s.eq "send-only token may not list drafts" (← apiRequest ctx sender .get path).status .forbidden
+    s.eq "send-only token may not delete drafts"
+      (← apiRequest ctx sender .delete (path ++ [toString id])).status .forbidden
+    s.eq "unknown draft" (← apiRequest ctx drafter .delete (path ++ ["999"])).status .notFound
+    let d ← apiRequest ctx drafter .delete (path ++ [toString id])
+    s.eq "deleted" (d.status, (d.body.getObjValAs? Bool "found").toOption,
+      (d.body.getObjValAs? Bool "removed").toOption) (.ok, some true, some true)
+    s.eq "one left on the server" (← folderContents (port + 2) "Entwürfe").size 1
+    s.eq "one left listed" ((← apiRequest ctx drafter .get path).body.getArr?.toOption.map (·.size)) (some 1)
+    s.eq "deleted once only" (← apiRequest ctx drafter .delete (path ++ [toString id])).status .notFound
+    IO.FS.removeDirAll dir
+
 /-! ## Sent mail and answered threads, against `test/fake_imap.py` -/
 
 def mailFile (name : String) (lines : List String) (dir : System.FilePath) : IO Unit :=
@@ -778,26 +1059,11 @@ def writeMailbox (dir : System.FilePath) : IO Unit := do
     "Message-ID: <r1@example.org>", "In-Reply-To: <root@example.org>",
     "References: <root@example.org>", "Date: Mon, 19 Oct 2026 11:00:00 +0000", "", "Yes"] dir
 
-/-- Run `act` against a fake IMAP server serving `dir`, with its sent folder as `sent` says. -/
-def withFakeImap (dir : System.FilePath) (sent : String) (act : Array String → IO α) : IO α := do
-  let port := 20000 + (← IO.rand 0 20000)
-  let child ← IO.Process.spawn {
-    cmd := "python3",
-    args := #["test/fake_imap.py", dir.toString, toString port, sent],
-    stdin := .null, stdout := .null, stderr := .null }
-  let transport := #["nc", "127.0.0.1", toString port]
-  try
-    -- Up, and has read the directory.
-    for _ in [0:50] do
-      IO.sleep 100
-      let ok ← (do
-        let c ← Conn.open (.command transport)
-        c.logout : IO Unit).toBaseIO
-      if ok matches .ok _ then break
-    IO.sleep 500
-    act transport
-  finally
-    child.kill
+/-- Run `act` against a fake IMAP server serving `dir` on a random port, with its sent folder as
+    `sent` says (and `more` of its options). -/
+def withFakeImapDir (dir : System.FilePath) (sent : String) (act : Array String → IO α)
+    (more : Array String := #[]) : IO α := do
+  withFakeImapOn dir (20000 + (← IO.rand 0 20000)) (#[sent] ++ more) act
 
 def imapCtx (dbPath : System.FilePath) (transport : Array String) (extra : List (String × Json))
     (stop := false) : IO (ConnectorCtx × Connector.ImapSource.Settings) := do
@@ -813,7 +1079,7 @@ def imapCtx (dbPath : System.FilePath) (transport : Array String) (extra : List 
 /-- The sent folder's state as recorded by a session that stops as soon as it has looked. -/
 def sentStateWith (dbPath : System.FilePath) (dir : System.FilePath) (sent : String)
     (extra : List (String × Json) := []) : IO Json :=
-  withFakeImap dir sent fun transport => do
+  withFakeImapDir dir sent fun transport => do
     let (ctx, s) ← imapCtx dbPath transport extra (stop := true)
     Connector.ImapSource.session ctx s .sent
     Connector.ImapSource.outgoingStatus ctx.source ctx.db
@@ -845,7 +1111,7 @@ def answeredTests (s : Suite) : IO Unit := do
     let ns ← Db.listNotifications db Scope.full { state := "all" }
     let some n := ns.find? (·.data.title == title) | return (none, none)
     return (n.answered, n.lastOutgoingAt)
-  withFakeImap dir "flagged" fun transport => do
+  withFakeImapDir dir "flagged" fun transport => do
     let (ctx, st) ← imapCtx dbPath transport [("sentHistory", toJson 1)]
     let c ← Conn.open (.command transport)
     c.login (← st.credentials)
@@ -970,11 +1236,76 @@ def answeredTests (s : Suite) : IO Unit := do
   s.eq "not answered, where it can be known" (Server.withAnswers #["a"] n).answered (some false)
   IO.FS.removeDirAll tmp
 
+/-! ## Drafts are not mail, against `test/fake_imap.py` -/
+
+/-- Neither the drafts folder nor anything flagged `\Draft` is indexed: as received mail, nor as
+    sent mail that would make a thread answered. -/
+def draftsSyncTests (s : Suite) : IO Unit := do
+  IO.println "drafts are not indexed"
+  let tmp ← IO.FS.createTempDir
+  let dir := tmp / "mail"
+  IO.FS.createDirAll dir
+  mailFile "in1.eml" ["From: Ann <ann@example.org>", "To: me@example.org", "Subject: Plans",
+    "Message-ID: <root@example.org>", "Date: Mon, 19 Oct 2026 10:00:00 +0000", "", "Friday?"] dir
+  mailFile "s1.sent.eml" ["From: Me <me@example.org>", "To: bob@example.org",
+    "Subject: Hello Bob", "Message-ID: <s1@example.org>", "Date: Mon, 19 Oct 2026 10:30:00 +0000",
+    "", "Hi"] dir
+  -- A draft in the drafts folder, not flagged `\Draft`, and one flagged so in the sent folder:
+  -- both replies to the root, which neither may make answered.
+  mailFile "d1.draft.eml" ["From: Me <me@example.org>", "To: ann@example.org",
+    "Subject: Re: Plans", "Message-ID: <d1@example.org>", "In-Reply-To: <root@example.org>",
+    "References: <root@example.org>", "Date: Mon, 19 Oct 2026 11:00:00 +0000", "", "Maybe"] dir
+  mailFile "d2.draft.sent.eml" ["From: Me <me@example.org>", "To: ann@example.org",
+    "Subject: Re: Plans (unfinished)", "Message-ID: <d2@example.org>",
+    "In-Reply-To: <root@example.org>", "References: <root@example.org>",
+    "Date: Mon, 19 Oct 2026 11:30:00 +0000", "", "Perh"] dir
+  Vault.install (← IO.getRandomBytes 32)
+  let dbPath := tmp / "test.sqlite"
+  let db ← Db.connect dbPath
+  Db.migrate db
+  let everything : IO (List (String × Bool)) := do
+    let ns ← Db.listNotifications db Scope.full
+      { state := "all", direction := some "all", sort := "oldest" }
+    return ns.toList.map fun n => (n.data.title, n.data.outgoing)
+  withFakeImapDir dir "flagged" fun transport => do
+    -- The drafts folder is even among `folders`.
+    let (ctx, st) ← imapCtx dbPath transport [("folders", toJson #["INBOX", "Entwürfe"])]
+    let c ← Conn.open (.command transport)
+    c.login (← st.credentials)
+    let listed ← c.list
+    c.logout
+    s.check "the drafts folder, by \\Drafts" (Connector.ImapSource.isDraftsFolder st listed "Entwürfe")
+    s.check "INBOX is not the drafts folder" (!Connector.ImapSource.isDraftsFolder st listed "INBOX")
+    s.eq "drafts folder and sent folder: one way of finding them"
+      ((st.draftsSpec.find? listed), (st.sentSpec.find? listed)) (some "Entwürfe", some "Sent")
+    let worker ← IO.asTask (Connector.ImapSource.run ctx)
+    for _ in [0:100] do
+      if (← everything).length ≥ 2 then break
+      IO.sleep 100
+    -- The other workers have had their time too.
+    IO.sleep 2000
+    ctx.stop.set true
+    discard <| IO.wait worker
+  s.eq "drafts: only what was received and sent" (← everything)
+    [("Plans", false), ("Hello Bob", true)]
+  let some root := (← Db.listNotifications db Scope.full { state := "all" }).find?
+    (·.data.title == "Plans") | s.check "the root is listed" false
+  s.eq "drafts: a reply drafted is not an answer" (root.answered, root.lastOutgoingAt) (some false, none)
+  -- A `sentFolder` naming the drafts folder: not synced as the sent folder either.
+  let wrong ← sentStateWith dbPath dir "none" [("sentFolder", "Entwürfe")]
+  s.eq "sentFolder naming the drafts folder: missing" (wrong.getObjValAs? String "state" |>.toOption)
+    (some "missing")
+  s.check "and why" (((wrong.getObjValAs? String "detail").toOption.getD "").endsWith
+    "is the drafts folder; set 'sentFolder'") wrong.compress
+  IO.FS.removeDirAll tmp
+
 def main : IO UInt32 := do
   let s : Suite := { failures := ← IO.mkRef #[] }
   mimeTests s
   attachmentTests s
   sendingTests s
+  draftTests s
+  draftImapTests s
   readSyncTests s
   imapTests s
   githubTests s
@@ -988,6 +1319,7 @@ def main : IO UInt32 := do
   oauthTests s
   secondFactorCryptoTests s
   answeredTests s
+  draftsSyncTests s
   let failures ← s.failures.get
   if failures.isEmpty then
     IO.println "all tests passed"

@@ -994,7 +994,8 @@ function describeScope(scope) {
     .filter(Boolean).join(" and ");
   return [`Sees ${sources}${labels ? ", " + labels : ""}${time ? ", " + time : ""}.`,
     scope.write ? "May mark read, archive, star and label." : "Read-only.",
-    scope.send ? "May send messages." : null].filter(Boolean);
+    scope.send ? "May send messages." : null,
+    scope.drafts ? "May keep drafts." : null].filter(Boolean);
 }
 
 /** Any time, since a date, or a moving window of hours or days. */
@@ -1034,12 +1035,14 @@ async function tokensPage(created) {
     const sources = {}, labels = {}, time = {};
     const write = h("input", { type: "checkbox" });
     const send = h("input", { type: "checkbox" });
+    const drafts = h("input", { type: "checkbox" });
     const error = h("p", { class: "error", role: "alert" });
     const create = async () => {
       if (!name.value.trim()) { error.textContent = "Give the token a name."; return; }
       try {
         const t = await api("POST", "tokens", { name: name.value.trim(),
           scope: { sources: sources.get(), labels: labels.get(), write: write.checked, send: send.checked,
+            drafts: drafts.checked,
             ...time.get() } });
         close();
         showSettings("tokens", t);
@@ -1053,6 +1056,8 @@ async function tokensPage(created) {
       row("Changes", h("label", { class: "check" }, write, "May mark read, archive, star and label")),
       row("Sending", h("label", { class: "check" }, send, "May send messages through its sources"),
         "Replies to what it sees, and new messages. What is sent cannot be taken back."),
+      row("Drafts", h("label", { class: "check" }, drafts, "May keep drafts in its sources"),
+        "Stores replies and messages in the drafts folder for you to send; never sends them."),
       error,
       h("div", { class: "buttons end" }, h("button", { onclick: close }, "Cancel"),
         h("button", { class: "primary", onclick: create }, "Create token")),

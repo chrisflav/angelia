@@ -11,7 +11,9 @@ conversation still needs an answer.
   `Sent Messages`, `Sent Mail`, `INBOX.Sent`, `INBOX/Sent`, `Gesendet`, `Gesendete Elemente`,
   `Gesendete Objekte`). The newest `sentHistory` messages (default 1000) are stored on the first
   sync. A sent folder synced before with fewer (the first sync used to take `initialSync`) is
-  backfilled once, and after that only what is new is fetched, as with the inbox.
+  backfilled once, and after that only what is new is fetched, as with the inbox. The drafts
+  folder is found the same way (`\Drafts`, `draftsFolder`, `Drafts`; see [drafts.md](drafts.md))
+  and is never synced, nor is a message flagged `\Draft`: a drafted reply does not answer.
 * Whatever is sent through angelia (`POST /api/notifications/<id>/reply`,
   `POST /api/sources/<name>/messages`), from any source that can send.
 * **Zulip**: the account's own messages.
@@ -27,7 +29,7 @@ and never shows in the inbox.
 |-------------------|---------------------------|-----------------------------------------------|
 | `syncSent`        | `true`                    | Sync the sent folder at all                   |
 | `sentFolder`      | none                      | Its name, for a server that flags none `\Sent` (a mailbox flagged `\Sent` wins over it) |
-| `sentFolderNames` | see above                 | Names tried after that                        |
+| `sentFolderNames` | see above                 | Names tried after that, in any case           |
 | `sentHistory`     | `1000`                    | How many of the newest sent messages to store |
 
 ## In the API

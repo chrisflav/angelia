@@ -3,15 +3,21 @@
 
 Serves the ``*.eml`` files in a directory as INBOX, in name order, and notices new files while
 running: a client in IDLE gets ``* n EXISTS`` within a fraction of a second. A second folder,
-``Sent``, flagged ``\\Sent``, takes what is APPENDed to it, and serves the ``*.sent.eml`` files
-of the directory. Plain TCP; point the connector at it with
+``Sent``, flagged ``\\Sent``, takes what is APPENDed to it, with its flags, and serves the
+``*.sent.eml`` files of the directory (``*.draft.sent.eml`` flagged ``\\Draft``, as a mail
+program might leave one). So does a drafts folder, ``Entwürfe`` flagged ``\\Drafts`` -- or, given
+``unflagged-drafts``, a ``Brouillons`` that is not flagged --, serving the ``*.draft.eml`` files
+(not flagged ``\\Draft``, as some mail programs keep drafts). ``UID SEARCH`` takes ``DRAFT`` and
+``HEADER <name> <value>``, and ``UID EXPUNGE`` / ``EXPUNGE`` remove what is flagged ``\\Deleted``;
+given ``no-uidplus``, the server does not announce UIDPLUS and refuses ``UID EXPUNGE``, as servers
+without it do. Plain TCP; point the connector at it with
 ``"transport": ["nc", "127.0.0.1", "<port>"]``.
 
-    fake_imap.py MAILDIR [PORT] [SENT]
+    fake_imap.py MAILDIR [PORT] [SENT] [unflagged-drafts] [no-uidplus]
 
 ``SENT`` says what the sent folder is like: ``flagged`` (the default), ``unflagged`` (called
 ``Sent Items``, without ``\\Sent``), ``refused`` (flagged, but it cannot be opened, as in some
-Microsoft 365 tenants), or ``none``.
+Microsoft 365 tenants), or ``none``. The options after ``PORT`` may come in any order.
 
 Accepts any credentials. Implements only what the connector sends.
 """
@@ -26,7 +32,8 @@ import time
 
 MAILDIR = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 11143
-SENT = sys.argv[3] if len(sys.argv) > 3 else "flagged"
+OPTIONS = sys.argv[3:]
+SENT = next((o for o in OPTIONS if o in ("flagged", "unflagged", "refused", "none")), "flagged")
 SENT_NAME = "Sent Items" if SENT == "unflagged" else "Sent"
 
 lock = threading.Lock()
@@ -34,14 +41,22 @@ lock = threading.Lock()
 folders = {"INBOX": (1234, "", [])}  # messages: [uid, bytes, flags]
 if SENT != "none":
     folders[SENT_NAME] = (5678, "" if SENT == "unflagged" else " \\Sent", [])
+if "unflagged-drafts" in OPTIONS:
+    DRAFTS_NAME = "Brouillons"
+    folders[DRAFTS_NAME] = (91, "", [])
+else:
+    DRAFTS_NAME = "Entw&APw-rfe"  # "Entwürfe", modified UTF-7 on the wire
+    folders[DRAFTS_NAME] = (90, " \\Drafts", [])
+UIDPLUS = "no-uidplus" not in OPTIONS
+CAPS = b"IMAP4rev1 IDLE" + (b" UIDPLUS" if UIDPLUS else b"") + b" AUTH=PLAIN"
 seen_files = set()
 idlers = {}  # handler -> folder it is idling on
 
 
-def add(folder, data):
+def add(folder, data, flags=()):
     with lock:
         msgs = folders[folder][2]
-        msgs.append([(msgs[-1][0] + 1) if msgs else 100, data, set()])
+        msgs.append([(msgs[-1][0] + 1) if msgs else 100, data, set(flags)])
         count = len(msgs)
     for h, f in list(idlers.items()):
         if f == folder:
@@ -54,9 +69,14 @@ def scan():
             seen_files.add(name)
             with open(os.path.join(MAILDIR, name), "rb") as f:
                 data = f.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-            if name.endswith(".sent.eml"):
+            if name.endswith(".draft.sent.eml"):
+                if SENT_NAME in folders:
+                    add(SENT_NAME, data, ["\\Draft"])
+            elif name.endswith(".sent.eml"):
                 if SENT_NAME in folders:
                     add(SENT_NAME, data)
+            elif name.endswith(".draft.eml"):
+                add(DRAFTS_NAME, data)
             else:
                 add("INBOX", data)
 
@@ -94,7 +114,7 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         selected = "INBOX"
-        self.send(b"* OK [CAPABILITY IMAP4rev1 IDLE AUTH=PLAIN] fake ready\r\n")
+        self.send(b"* OK [CAPABILITY " + CAPS + b"] fake ready\r\n")
         while True:
             line = self.rfile.readline()
             if not line:
@@ -107,7 +127,7 @@ class Handler(socketserver.StreamRequestHandler):
                 sub, _, args = args.partition(" ")
                 cmd = "UID " + sub.upper()
             if cmd == "CAPABILITY":
-                self.send(b"* CAPABILITY IMAP4rev1 IDLE AUTH=PLAIN\r\n")
+                self.send(b"* CAPABILITY " + CAPS + b"\r\n")
             elif cmd == "AUTHENTICATE":
                 self.send(b"+ \r\n")
                 creds = base64.b64decode(self.rfile.readline().strip()).split(b"\0")
@@ -132,8 +152,42 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send(b"+ go ahead\r\n")
                 data = self.rfile.read(int(m.group(3)))
                 self.rfile.readline()  # the CRLF ending the command
-                add(box, data)
-                print("APPEND", box, len(data), file=sys.stderr, flush=True)
+                if box not in folders:
+                    self.send(f"{tag} NO [TRYCREATE] no such mailbox\r\n".encode())
+                    continue
+                add(box, data, re.findall(r"\\\w+", m.group(2)))
+                print("APPEND", box, m.group(2), len(data), file=sys.stderr, flush=True)
+            elif cmd == "UID SEARCH":
+                want_draft = re.search(r"(?i)\bDRAFT\b", args) is not None
+                hm = re.search(r'(?i)HEADER (\S+) "((?:[^"\\]|\\.)*)"', args)
+                with lock:
+                    msgs = list(folders[selected][2])
+                found = []
+                for uid, data, flags in msgs:
+                    if want_draft and "\\Draft" not in flags:
+                        continue
+                    if hm:
+                        head = data.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+                        pat = rf"(?im)^{re.escape(hm.group(1))}:[^\r\n]*{re.escape(hm.group(2))}"
+                        if not re.search(pat, head):
+                            continue
+                    found.append(str(uid))
+                self.send(("* SEARCH" + "".join(" " + u for u in found) + "\r\n").encode())
+                print(selected, "SEARCH", args, found, file=sys.stderr, flush=True)
+            elif cmd == "UID EXPUNGE" and not UIDPLUS:
+                self.send(f"{tag} BAD unknown command\r\n".encode())
+                continue
+            elif cmd in ("EXPUNGE", "UID EXPUNGE"):
+                with lock:
+                    msgs = folders[selected][2]
+                    only = parse_set(args, [m[0] for m in msgs]) if args else None
+                    gone = [i + 1 for i, m in enumerate(msgs)
+                            if "\\Deleted" in m[2] and (only is None or m[0] in only)]
+                    for seq in reversed(gone):
+                        del msgs[seq - 1]
+                for seq in reversed(gone):
+                    self.send(f"* {seq} EXPUNGE\r\n".encode())
+                print(selected, cmd, args, gone, file=sys.stderr, flush=True)
             elif cmd in ("FETCH", "UID FETCH"):
                 spec, _, items = args.partition(" ")
                 m = re.search(r"<0\.(\d+)>", items)

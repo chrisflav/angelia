@@ -9,7 +9,9 @@ import Angelia.Connector.Zulip
 Every kind of source is a normaliser plus, for sources angelia fetches from itself, a long-running
 worker, and -- for those that can -- a way to send: a `Draft` in, the raw event of what was sent
 out, and the prefilled reply to a notification. The API and the web client send through any of
-them alike (`Angelia.Server`); a kind that cannot send (GitHub) leaves those out. A kind whose
+them alike (`Angelia.Server`); a kind that cannot send (GitHub) leaves those out. A kind can also
+keep drafts where its sources keep them (`saveDraft`, `deleteDraft`) -- apart from sending, so
+that a client may prepare a message without being able to send one. A kind whose
 sources keep read state of their own says how to pass on a change of it (`setRead`), and brings
 theirs over as it syncs: reading something here reads it there, and the other way round.
 Adding a source in Lean is a module and a line here. Adding one *outside* Lean needs no
@@ -25,6 +27,12 @@ namespace Angelia.Connector
     stored like anything received, as an outgoing notification. -/
 abbrev Sender := SourceConfig → System.FilePath → Draft → Option Json → IO RawEvent
 
+/-- Keeping a draft in a source, never sending it: given the source and the database, a draft,
+    files to attach, and -- for a reply -- the raw payload of what it answers; returns where the
+    draft went. -/
+abbrev DraftSaver :=
+  SourceConfig → System.FilePath → Draft → Array Mail.OutgoingAttachment → Option Json → IO SavedDraft
+
 structure Kind where
   name : String
   normalize : Normalizer
@@ -34,6 +42,12 @@ structure Kind where
       notifications have nothing to answer to) leaves the default. -/
   canSend : SourceConfig → Bool := fun _ => false
   send : Sender := fun s _ _ _ => throw (IO.userError s!"source '{s.name}' cannot send")
+  /-- Whether a source of this kind, as configured, can keep drafts (`saveDraft`). -/
+  canDraft : SourceConfig → Bool := fun _ => false
+  saveDraft : DraftSaver := fun s _ _ _ _ => throw (IO.userError s!"source '{s.name}' cannot keep drafts")
+  /-- Delete a draft `saveDraft` stored, by what it returned. -/
+  deleteDraft : SourceConfig → System.FilePath → SavedDraft → IO DraftDeletion :=
+    fun s _ _ => throw (IO.userError s!"source '{s.name}' cannot keep drafts")
   /-- The prefilled reply to a notification, from its raw payload (`true`: to everyone it went
       to); `none` where it has none. -/
   replyDraft : SourceConfig → Json → Bool → Option Draft := fun _ _ _ => none
@@ -69,6 +83,8 @@ def kinds : Array Kind := #[
   { name := "imap", normalize := ImapSource.normalize, run := some ImapSource.run
     canSend := ImapSource.canSend, send := ImapSource.send, replyDraft := ImapSource.replyDraft
     checkDraft := ImapSource.checkDraft, setRead := ImapSource.setRead
+    canDraft := fun _ => true, saveDraft := ImapSource.saveDraft
+    deleteDraft := fun s db d => ImapSource.deleteDraft s db d.messageId d.folder,
     outgoing := ImapSource.outgoingStatus },
   { name := "github", normalize := GitHub.normalize, run := some GitHub.run
     setRead := GitHub.setRead },

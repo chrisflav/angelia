@@ -48,6 +48,11 @@ structure Config where
   /-- Session lifetime, in days since last use. -/
   sessionDays : Nat := 30
   sources : Array SourceConfig := #[]
+  /-- The largest file a draft may carry (`POST /api/sources/<name>/drafts`), in bytes. -/
+  maxAttachmentBytes : Nat := 10 * 1024 * 1024
+  /-- The most a draft's files may come to together, in bytes. Requests are capped at 16 MiB
+      besides, which base64 makes about 12 MiB of files. -/
+  maxTotalAttachmentBytes : Nat := 10 * 1024 * 1024
   /-- The whole configuration, for settings that are secrets (`unlockKey`). -/
   json : Json := .null
 deriving Inhabited
@@ -73,6 +78,8 @@ instance : FromJson Config where
       secureCookies := ← opt "secureCookies" d.secureCookies
       sessionDays := ← opt "sessionDays" d.sessionDays
       sources := ← opt "sources" #[]
+      maxAttachmentBytes := ← opt "maxAttachmentBytes" d.maxAttachmentBytes
+      maxTotalAttachmentBytes := ← opt "maxTotalAttachmentBytes" d.maxTotalAttachmentBytes
       json := j }
 
 def Config.publicOrigin (c : Config) : String :=

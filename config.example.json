@@ -5,6 +5,8 @@
   "staticDir": "static",
   "passwordHash": "output of: angelia hash-password",
   "secureCookies": true,
+  "maxAttachmentBytes": 10485760,
+  "maxTotalAttachmentBytes": 10485760,
   "sources": [
     {
       "name": "mail",
@@ -19,6 +21,7 @@
       "displayName": "Me Example",
       "syncSent": true,
       "sentHistory": 1000,
+      "draftsFolder": "Drafts",
       "smtp": { "host": "smtp.example.org", "port": 465 }
     },
     {

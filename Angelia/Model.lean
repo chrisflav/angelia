@@ -95,6 +95,24 @@ instance : FromJson Draft where
     return { to := ← opt "to" #[], cc := ← opt "cc" #[], bcc := ← opt "bcc" #[]
              subject := ← opt "subject" "", body := ← opt "body" "" }
 
+/-- Where a source put a draft (`Connector.Kind.saveDraft`): its `Message-ID` (without angle
+    brackets), by which it is found again, and the folder. -/
+structure SavedDraft where
+  messageId : String
+  folder : String
+deriving Inhabited, Repr, BEq, ToJson, FromJson
+
+/-- What deleting a draft did (`Connector.Kind.deleteDraft`). -/
+inductive DraftDeletion where
+  /-- It was not there any more: sent or deleted elsewhere. -/
+  | gone
+  /-- It was removed. -/
+  | removed
+  /-- It was only marked for deletion (`\Deleted`), for the user's mail program to remove: the
+      server cannot remove one message alone without removing others marked so too. -/
+  | marked
+deriving Inhabited, Repr, BEq
+
 /-- A stored notification. -/
 structure Notification where
   id : Int
@@ -164,6 +182,11 @@ structure Scope where
   /-- Whether the token may send messages, through the sources in scope: replies to what it can
       see, and new messages. Apart from `write`, since a message sent cannot be taken back. -/
   send : Bool := false
+  /-- Whether the token may keep drafts in the sources in scope (`/api/sources/<name>/drafts`):
+      store them, list and delete the ones stored so. Apart from `send`, and not implied by it:
+      a draft is only stored, for a person to send, so this is the one to give a client that
+      prepares answers. -/
+  drafts : Bool := false
   /-- Only notifications from this time on (Unix seconds). -/
   since : Option Int := none
   /-- Only notifications from the past this many seconds. -/
@@ -180,10 +203,11 @@ instance : FromJson Scope where
     if within == some 0 then throw "'within' must be positive"
     return { sources := ← opt "sources", labels := ← opt "labels"
              write := (← opt "write").getD false, send := (← opt "send").getD false
+             drafts := (← opt "drafts").getD false
              since := ← opt "since", within }
 
 /-- The scope of a logged-in session. -/
-def Scope.full : Scope := { write := true, send := true }
+def Scope.full : Scope := { write := true, send := true, drafts := true }
 
 /-- The scope parameters as SQL arguments: JSON arrays for `json_each`, or `NULL`. -/
 def Scope.sqlArgs (s : Scope) : Option String × Option String :=

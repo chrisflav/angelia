@@ -36,6 +36,6 @@ python3 test/check_fakes.py    # smoke-checks the fake servers in test/
 protocol data, rules, scopes, the cryptography and the vault.
 
 `test/` holds small fake servers for exercising the connectors end to end by hand:
-`fake_imap.py` (IMAP with IDLE and a `Sent` folder), `fake_smtp.py`, `fake_github.py` and
+`fake_imap.py` (IMAP with IDLE, a `Sent` and a `Drafts` folder), `fake_smtp.py`, `fake_github.py` and
 `fake_zulip.py`. Each docstring says how to start it and how to point a source at it.
 `check_fakes.py` starts each on a free local port and checks it still answers as documented.

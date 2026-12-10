@@ -63,6 +63,21 @@ and `username` and `password` / `passwordCommand`, which default to the account'
 account sends with a token from the same refresh token, for `smtp.oauth2Scope` (default: the
 account's scope) -- Microsoft 365 wants `https://outlook.office.com/SMTP.Send offline_access`,
 which the refresh token must have been granted, and SMTP AUTH enabled for the mailbox.
+
+## Drafts
+
+Any IMAP source can keep drafts, with or without `smtp` (`saveDraft`): the message is written as
+it would be sent, `Bcc` included, and stored with `APPEND` in the drafts folder, flagged `\Draft`
+(and `\Seen`), for a mail program to finish and send. Nothing is sent. The drafts folder is the
+mailbox the server flags `\Drafts` (RFC 6154); for a server that flags none, `draftsFolder` names
+it (else a mailbox called `Drafts`) -- found as the sent folder is (`SpecialFolder`). Drafts are
+not mail received or sent: the drafts folder is never synced, even if among `folders` or named
+by `sentFolder`, nor is anything flagged `\Draft`, wherever it is. `deleteDraft` removes one
+again, found by its `Message-ID` among the messages flagged `\Draft`, so it never touches anything
+else: it flags it `\Deleted` and expunges just it with `UID EXPUNGE`. A server without UIDPLUS (RFC 4315) has only
+`EXPUNGE`, which would also remove whatever else the user's mail program had flagged `\Deleted`
+and kept there; on such a server the draft is only flagged, and the user's mail program removes it
+when it next expunges the folder.
 -/
 
 open Lean Angelia.Imap
@@ -105,6 +120,8 @@ structure Settings where
   /-- How many of the newest messages in the sent folder are stored: on its first sync, and
       once for a sent folder synced before with fewer (`backfillHistory`). -/
   sentHistory : Nat
+  /-- The drafts folder by name, for a server that flags none `\Drafts`. -/
+  draftsFolder : Option String
   smtp : Option Smtp
   /-- Keep read state in step with the server, both ways (`\Seen`). -/
   readSync : Bool
@@ -201,6 +218,7 @@ def Settings.load (source : String) (dbPath : System.FilePath) (j : Json)
     sentFolder := (j.getObjValAs? String "sentFolder").toOption
     sentFolderNames := get "sentFolderNames" defaultSentFolderNames
     sentHistory := get "sentHistory" 1000
+    draftsFolder := (j.getObjValAs? String "draftsFolder").toOption
     readSync := get "readSync" true
     initialSync := get "initialSync" 50
     maxBytes := get "maxBytes" defaultMaxBytes
@@ -372,6 +390,8 @@ def fetchInto (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String) (
   for batch in batches do
     if ← ctx.stopping then return fresh
     let fetched ← c.fetch (uidSet batch) true s.maxBytes
+    -- A draft (`\Draft`), wherever a mail program keeps it, is neither received nor sent.
+    let fetched := fetched.filter fun f => !f.flags.any (·.toLower == "\\draft")
     let events := fetched.map (toRawEvent folder uidValidity s.maxBytes outgoing)
     fresh := fresh + (← ctx.ingest events)
     done := done + batch.size
@@ -486,13 +506,37 @@ inductive Target where
   | folder (name : String)
   | sent
 
-/-- The sent folder's name, if the account has one: the mailbox the server flags `\Sent`, else
-    `sentFolder`, else the first of `sentFolderNames` the server has. -/
-def sentFolderOf (s : Settings) (c : Conn) : IO (Option String) := do
-  let listed ← c.list
-  if let some f := sentMailbox? listed then return some f
-  if let some f := s.sentFolder then return some f
-  return s.sentFolderNames.find? fun n => listed.any (·.2 == n)
+/-- A folder with a special use (RFC 6154), as it is looked for: the mailbox the server flags
+    `attr`, else the one set by name (`configured`), else the first of `names` the server has --
+    by any case, as the server spells it. The sent and the drafts folder are found so. -/
+structure SpecialFolder where
+  attr : String
+  configured : Option String
+  names : Array String
+
+/-- The folder, from the server's `LIST` (`Conn.list`). -/
+def SpecialFolder.find? (f : SpecialFolder) (listed : Array (List String × String)) :
+    Option String :=
+  specialUseMailbox? f.attr listed <|> f.configured <|> f.names.findSome? fun n =>
+    listed.findSome? fun (_, m) => if m.toLower == n.toLower then some m else none
+
+/-- The sent folder: flagged `\Sent`, else `sentFolder`, else the first of `sentFolderNames`. -/
+def Settings.sentSpec (s : Settings) : SpecialFolder :=
+  { attr := "\\Sent", configured := s.sentFolder, names := s.sentFolderNames }
+
+/-- The drafts folder: flagged `\Drafts`, else `draftsFolder`, else one called `Drafts`. -/
+def Settings.draftsSpec (s : Settings) : SpecialFolder :=
+  { attr := "\\Drafts", configured := s.draftsFolder, names := #["Drafts"] }
+
+/-- The sent folder's name, if the account has one (`Settings.sentSpec`). -/
+def sentFolderOf (s : Settings) (c : Conn) : IO (Option String) :=
+  return s.sentSpec.find? (← c.list)
+
+/-- Whether a folder is the drafts folder: never synced, since what is in it is not mail anyone
+    received or sent, but drafts -- this API's own (`saveDraft`) among them. -/
+def isDraftsFolder (s : Settings) (listed : Array (List String × String)) (folder : String) :
+    Bool :=
+  (s.draftsSpec.find? listed).any (·.toLower == folder.toLower)
 
 /-- The cursor key the sent folder's state is kept under (`outgoingStatus`). Not a mailbox name
     any server would have, which is what the other cursors are keyed by. -/
@@ -520,9 +564,21 @@ partial def session (ctx : ConnectorCtx) (s : Settings) (target : Target) : IO U
   let c ← Conn.open s.transport
   try
     c.login (← s.credentials)
-    let folder ← match target with
-      | .folder f => pure (some f)
-      | .sent => sentFolderOf s c
+    let listed ← c.list
+    let folder := match target with
+      | .folder f => some f
+      | .sent => s.sentSpec.find? listed
+    -- The drafts folder is not synced, as received mail nor as sent: looked at again in a while,
+    -- in case the server's folders change.
+    if let some f := folder.filter (isDraftsFolder s listed) then
+      if target matches .sent then
+        recordSent ctx folder (some s!"'{f}' is the drafts folder; set 'sentFolder'")
+      else
+        ctx.log s!"{f}: the drafts folder, not synced"
+        ctx.health "ok" (some s!"{f}: the drafts folder, not synced")
+      c.logout
+      discard <| ctx.sleep (6 * 3600)
+      return
     -- No sent folder, or one already watched as an ordinary folder: nothing to do here. Asked
     -- again in a while, since a mail program may create one.
     let some folder := folder.filter (fun f => !(target matches .sent) || !s.folders.contains f)
@@ -624,10 +680,69 @@ def send (source : SourceConfig) (dbPath : System.FilePath) (d : Draft) (origina
            payload := Json.mkObj [("folder", toJson folder), ("flags", toJson #["\\Seen"]),
              ("outgoing", true), ("truncated", false), ("raw", message)] }
 
-/-- A draft a mail account can send: every recipient an address (or a list of them). -/
+/-- A draft a mail account can send: every recipient an address (or a list of them), and every
+    part of a list one -- for sending as for drafts, so a mistyped part is refused rather than
+    dropped. -/
 def checkDraft (d : Draft) : Except String Unit := do
   for a in d.to ++ d.cc ++ d.bcc do
-    if (Mail.parseAddressList a).isEmpty then throw s!"not an address: {a}"
+    if (← Mail.checkAddressList a).isEmpty then throw s!"not an address: {a}"
+
+/-! ## Drafts -/
+
+/-- The drafts folder (`Settings.draftsSpec`); `none` if the account has none. -/
+def draftsFolderOf (s : Settings) (c : Conn) : IO (Option String) :=
+  return s.draftsSpec.find? (← c.list)
+
+/-- Store a draft in the account's drafts folder, flagged `\Draft`, never sending it: in reply to
+    the message whose raw payload is given, if one is (`In-Reply-To`, `References`). Returns its
+    `Message-ID` and the folder it went to. -/
+def saveDraft (source : SourceConfig) (dbPath : System.FilePath) (d : Draft)
+    (attachments : Array Mail.OutgoingAttachment) (original : Option Json) : IO SavedDraft := do
+  let s ← Settings.load source.name dbPath source.settings (checkCredentials := false)
+  let raw := original.bind (·.getObjValAs? String "raw" |>.toOption)
+  let (inReplyTo, references) := (raw.map Mail.replyThreading).getD (none, [])
+  let sender : Mail.Address := { name := s.name, addr := s.address }
+  let messageId := s!"{← randomToken 16}@{sender.domain}"
+  let message := Mail.compose
+    { «from» := sender, date := ← nowSeconds, messageId, inReplyTo, references, keepBcc := true }
+    d attachments
+  let c ← Conn.open s.transport
+  try
+    c.login (← s.credentials)
+    let some folder ← draftsFolderOf s c
+      | throw (IO.userError
+          "the account has no drafts folder: none is flagged \\Drafts; set 'draftsFolder'")
+    c.append folder message "\\Draft \\Seen"
+    c.logout
+    return { messageId, folder }
+  catch e =>
+    c.close
+    throw e
+
+/-- Delete a draft this API stored (`saveDraft`): the messages in `folder` flagged `\Draft` with
+    this `Message-ID`, and nothing else. A draft already sent or deleted elsewhere is simply
+    `gone`; on a server without UIDPLUS it is only `marked` (see `Conn.deleteUids`). -/
+def deleteDraft (source : SourceConfig) (dbPath : System.FilePath) (messageId folder : String) :
+    IO DraftDeletion := do
+  let s ← Settings.load source.name dbPath source.settings (checkCredentials := false)
+  let id ← match quote s!"<{messageId}>" with
+    | .ok q => pure q
+    | .error e => throw (IO.userError e)
+  let c ← Conn.open s.transport
+  try
+    c.login (← s.credentials)
+    -- Renamed since? Then the drafts folder as it is now.
+    try discard <| c.select folder
+    catch e =>
+      let some f ← draftsFolderOf s c | throw e
+      discard <| c.select f
+    let uids ← c.searchUids s!"DRAFT HEADER Message-ID {id}"
+    let expunged ← c.deleteUids uids
+    c.logout
+    return if uids.isEmpty then .gone else if expunged then .removed else .marked
+  catch e =>
+    c.close
+    throw e
 
 /-- Settings loaded for passing on read state, kept per source: their credentials keep an OAuth
     access token until it expires, rather than a refresh for every change. -/
