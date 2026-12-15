@@ -4,8 +4,9 @@ A self-hosted inbox for notifications, written in Lean 4. Sources — IMAP mail,
 notifications, Zulip, and an ingest endpoint for anything else — are synced into one SQLite
 database, encrypted at rest, and shown in a web frontend (`static/`) served by the same process.
 Read state goes both ways for the sources that have their own, and replies and new messages can
-be sent through any source that can send. The design is described in the module docstrings,
-starting with `Angelia/Server.lean`.
+be sent through any source that can send; what is being written is saved as a draft while it is
+written, and can be resumed on any device (see `docs/drafts.md`). The design is described in the
+module docstrings, starting with `Angelia/Server.lean`.
 
 ## Running
 

@@ -113,6 +113,59 @@ inductive DraftDeletion where
   | marked
 deriving Inhabited, Repr, BEq
 
+/-- A copy of a message being written in a source's drafts folder: an `/api/sources/<source>/drafts`
+    id. -/
+structure MailCopy where
+  source : String
+  id : Int
+deriving Inhabited, Repr, BEq, ToJson, FromJson
+
+/-- A message being written, kept in angelia while it is (`/api/drafts`): what the web
+    interface saves as it is typed, so that closing it, reloading or another device loses
+    nothing. Unlike a `Draft` to send, nothing in it need be finished: a half-typed address is
+    kept as typed. `inReplyTo` is the notification it answers (`all`: to everyone), `mailDraft`
+    the copy last stored in the source's drafts folder (an `/api/sources/<name>/drafts` id), if
+    one was, and `staleMailDrafts` the copies before it that could not be deleted yet: deleting
+    them is tried again. -/
+structure ComposeDraft where
+  source : String
+  to : Array String := #[]
+  cc : Array String := #[]
+  bcc : Array String := #[]
+  subject : String := ""
+  body : String := ""
+  inReplyTo : Option Int := none
+  all : Bool := false
+  mailDraft : Option Int := none
+  staleMailDrafts : Array MailCopy := #[]
+deriving Inhabited, Repr, BEq, ToJson
+
+/-- Every field is optional but `source`; `in_reply_to` is taken for `inReplyTo` too, as by
+    `/api/sources/<name>/drafts`. -/
+instance : FromJson ComposeDraft where
+  fromJson? j := do
+    let opt {α} [FromJson α] (k : String) (d : α) : Except String α :=
+      match j.getObjVal? k with
+      | .ok .null | .error _ => pure d
+      | .ok v => fromJson? v
+    let inReplyTo ← opt "inReplyTo" (← opt "in_reply_to" none)
+    return { source := ← j.getObjValAs? String "source"
+             to := ← opt "to" #[], cc := ← opt "cc" #[], bcc := ← opt "bcc" #[]
+             subject := ← opt "subject" "", body := ← opt "body" "", inReplyTo
+             all := ← opt "all" false, mailDraft := ← opt "mailDraft" none
+             staleMailDrafts := ← opt "staleMailDrafts" #[] }
+
+/-- The most text a draft being written may hold, all its fields together: far more than anyone
+    types, and little enough that saving it on every pause stays cheap. -/
+def ComposeDraft.maxBytes : Nat := 1024 * 1024
+
+def ComposeDraft.size (d : ComposeDraft) : Nat :=
+  (d.to ++ d.cc ++ d.bcc).foldl (· + ·.utf8ByteSize) (d.subject.utf8ByteSize + d.body.utf8ByteSize)
+
+/-- The message to send or to store in the source, as written so far. -/
+def ComposeDraft.message (d : ComposeDraft) : Draft :=
+  { to := d.to, cc := d.cc, bcc := d.bcc, subject := d.subject, body := d.body }
+
 /-- A stored notification. -/
 structure Notification where
   id : Int

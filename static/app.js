@@ -20,6 +20,7 @@ const state = {
   views: [],
   counts: { unread: 0, sources: {}, labels: {} },
   sources: { configured: [], health: [] },
+  drafts: [],
   group: localStorage.getItem("angelia.group") || "",
   sort: localStorage.getItem("angelia.sort") || "newest",
 };
@@ -217,10 +218,11 @@ async function loadMore() {
 }
 
 async function loadMeta() {
-  const [labels, views, counts, sources] = await Promise.all([
+  const [labels, views, counts, sources, drafts] = await Promise.all([
     api("GET", "labels"), api("GET", "views"), api("GET", "counts"), api("GET", "sources"),
+    api("GET", "drafts").catch(() => []),
   ]);
-  Object.assign(state, { labels, views, counts, sources });
+  Object.assign(state, { labels, views, counts, sources, drafts });
   renderSidebar();
 }
 
@@ -256,6 +258,8 @@ function renderSidebar() {
     navItem("Unread", plain && f.state === "unread", () => setFilter({ state: "unread" })),
     navItem("Starred", plain && f.state === "starred", () => setFilter({ state: "starred" })),
     navItem("Sent", plain && f.state === "sent", () => setFilter({ state: "sent" })),
+    (state.drafts.length > 0 || sendingSources().length > 0) &&
+      navItem("Drafts", false, draftsDialog, state.drafts.length),
     navItem("Archived", plain && f.state === "archived", () => setFilter({ state: "archived" })),
     navItem("Everything", plain && f.state === "all", () => setFilter({ state: "all" })),
   ];
@@ -434,6 +438,7 @@ function renderDetail() {
   if (!n) { fill($("detail")); return; }
   // The preview until the whole body is here.
   const body = bodyOf(n) ?? n.body;
+  const replyDraft = state.drafts.find((d) => d.inReplyTo === n.id);
   const toggleLabel = async (l, on) => {
     await api(on ? "PUT" : "DELETE", `notifications/${n.id}/labels/${l.id}`);
     n.labels = on ? [...n.labels, l.id] : n.labels.filter((x) => x !== l.id);
@@ -453,6 +458,8 @@ function renderDetail() {
         canSend(n.source) && h("button", { onclick: () => composeDialog({ reply: n }) }, "Reply", key("r")),
         canSend(n.source) && h("button", { onclick: () => composeDialog({ reply: n, all: true }) },
           "Reply all", key("a")),
+        replyDraft && h("button", { onclick: () => composeDialog({ resume: replyDraft }),
+          title: "Go back to the reply you started" }, "Continue draft"),
         h("button", { onclick: () => update([n.id], { archived: !n.archived }) },
           n.archived ? "Move to inbox" : "Archive", key("e")),
         h("button", { onclick: () => update([n.id], { starred: !n.starred }) },
@@ -497,39 +504,173 @@ function attachmentList(n) {
 const sendingSources = () => state.sources.configured.filter((s) => s.canSend);
 const canSend = (source) => sendingSources().some((s) => s.name === source);
 
+const canDraft = (source) => state.sources.configured.some((s) => s.name === source && s.canDraft);
+
+/** The new message last left unsent, which "New message" goes back to: the key its dialog gave
+    it (`key` in `/api/drafts`), never its text. */
+const LAST_DRAFT = "draft";
+
+/** What a request kept alive past the page may carry: browsers refuse more than 64 KiB in all
+    such requests together. */
+const KEEPALIVE_BYTES = 60000;
+
+/** A random key for a draft, so that saving it again -- after the page came back from the
+    browser's cache, say -- never makes a second one. */
+const draftKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  (b) => b.toString(16).padStart(2, "0")).join("");
+
 /** Write a message: a new one, or with `reply` the answer to that notification (`all`: to
     everyone it went to), prefilled by the server the way the source answers. The same for every
-    source; a field is a comma-separated list where it takes addresses. */
-async function composeDialog({ reply, all } = {}) {
+    source; a field is a comma-separated list where it takes addresses.
+
+    What is written is kept on the server as a draft (`/api/drafts`) while it is written: a second
+    after typing stops, when the dialog closes and when the page is left. Opening the reply to
+    the same message, or "New message" again, goes back to it, and `resume` opens a draft from
+    the list; it is deleted once the message is sent, or when it is discarded. */
+async function composeDialog({ reply, all, resume } = {}) {
+  let saved = resume || null;
+  if (!saved && reply) {
+    try { saved = (await api("GET", "drafts")).find((d) => d.inReplyTo === reply.id) || null; }
+    catch (_) { /* written afresh */ }
+  }
+  const lastKey = prefs.get(LAST_DRAFT, "");
+  let looked = false;
+  if (!saved && !reply && lastKey) {
+    try {
+      saved = (await api("GET", "drafts")).find((d) => d.key === lastKey && d.inReplyTo == null) || null;
+      looked = true;
+    } catch (_) { /* written afresh */ }
+  }
+  if (looked && !saved) prefs.set(LAST_DRAFT, "");
+  if (saved?.inReplyTo != null) {
+    reply = reply || { id: saved.inReplyTo, source: saved.source };
+    all = saved.all;
+  }
   let draft = { to: [], cc: [], bcc: [], subject: "", body: "" };
   if (reply) {
     try { draft = await api("GET", `notifications/${reply.id}/reply` + (all ? "?all=1" : "")); }
     catch (err) { alert(err.message); return; }
   }
+  const shown = saved || draft;
   const from = h("select", {}, (reply ? [{ name: reply.source }] : sendingSources())
     .map((s) => h("option", { value: s.name }, s.name)));
   if (reply) from.disabled = true;
+  else if (saved) from.value = shown.source;
   const list = (xs) => xs.join(", ");
-  const to = h("input", { value: list(draft.to), placeholder: "name@example.org, …" });
-  const cc = h("input", { value: list(draft.cc) });
-  const bcc = h("input", { value: list(draft.bcc) });
-  const subject = h("input", { value: draft.subject });
+  const to = h("input", { value: list(shown.to), placeholder: "name@example.org, …" });
+  const cc = h("input", { value: list(shown.cc) });
+  const bcc = h("input", { value: list(shown.bcc) });
+  const subject = h("input", { value: shown.subject });
   const body = h("textarea", { rows: 14 });
-  body.value = draft.body;
+  body.value = shown.body;
   // A chat has channels and topics where mail has addresses and subjects; the hints follow the source.
   const subjectRow = row("Subject", subject);
+  const error = h("p", { class: "error", role: "alert" });
+  const status = h("span", { class: "draft-status", "aria-live": "polite" });
+  const sendButton = h("button", { class: "primary" }, "Send");
+  const mailButton = h("button", { title: "Store a copy in the account's drafts folder, for a mail program" },
+    "Save to mail drafts");
   const hint = () => {
     const kind = state.sources.configured.find((s) => s.name === from.value)?.kind;
     const chat = kind === "zulip";
-    to.placeholder = chat ? "#channel, or name@example.org, \u2026" : "name@example.org, \u2026";
+    to.placeholder = chat ? "#channel, or name@example.org, …" : "name@example.org, …";
     subjectRow.querySelector(".form-label").textContent = chat ? "Topic" : "Subject";
+    mailButton.hidden = !canDraft(from.value);
   };
   from.addEventListener("change", hint);
   hint();
-  const error = h("p", { class: "error", role: "alert" });
-  const sendButton = h("button", { class: "primary" }, "Send");
-  const dlg = openDialog(reply ? (all ? "Reply all" : "Reply") : "New message", (close) => {
-    const fields = (input) => input.value.trim() ? [input.value.trim()] : [];
+
+  const fields = (input) => input.value.trim() ? [input.value.trim()] : [];
+  const snapshot = () => ({ source: from.value, to: fields(to), cc: fields(cc), bcc: fields(bcc),
+    subject: subject.value, body: body.value, inReplyTo: reply ? reply.id : null, all: !!all });
+  // What the server holds: nothing is saved until something is written -- a draft is never made
+  // of what the dialog opened with (`initial`: nothing, or the reply's quote). Every save carries
+  // the dialog's key, so that the server keeps one draft however often it is created, and a
+  // count, so that an older save arriving after a newer one is not kept.
+  let id = saved ? saved.id : null;
+  const key = draftKey();
+  let rev = 0;
+  const initial = JSON.stringify(snapshot());
+  let stored = initial;
+  // Whether `leave` sent a save, which the page, if the browser brings it back, makes again.
+  let sentOnLeave = false;
+  let sending = false, finished = false, timer;
+  let saving = Promise.resolve();
+  const remember = () => { if (!reply) prefs.set(LAST_DRAFT, key); };
+  const forget = () => { if (prefs.get(LAST_DRAFT, "") === key) prefs.set(LAST_DRAFT, ""); };
+  /** Save what changed since the last save, one save at a time; `force` keeps it even unchanged. */
+  const save = (force) => {
+    clearTimeout(timer);
+    saving = saving.then(async () => {
+      const now = snapshot();
+      const text = JSON.stringify(now);
+      if (finished || sending || (text === stored && !(force && id === null))) return;
+      if (id === null && text === initial && !force) {
+        // Nothing written: no draft to make. One a save before made, its id not learnt (as the
+        // page was left), is found by its key, to be changed back.
+        if (rev === 0) return;
+        try { id = (await api("GET", "drafts")).find((d) => d.key === key)?.id ?? null; }
+        catch (_) { /* tried again with the next save */ }
+        if (id === null) return;
+      }
+      status.textContent = "Saving…";
+      const payload = { ...now, key, rev: ++rev };
+      try {
+        const d = id === null ? await api("POST", "drafts", payload)
+          : await api("PUT", `drafts/${id}`, payload);
+        id = d.id;
+        stored = text;
+        remember();
+        status.textContent = "Draft saved " + clock(new Date());
+      } catch (err) {
+        status.textContent = "Draft not saved: " + err.message;
+      }
+    });
+    return saving;
+  };
+  /** Leaving the page: what was not saved yet, in a request that outlives the page if it is small
+      enough to (`KEEPALIVE_BYTES`). One larger is sent as an ordinary request, which the browser
+      may cancel with the page: then what was written since the last save -- at most a second of
+      typing -- is lost. No text is kept in the browser. Not waiting for a save under way: the
+      key and the count sort them out. */
+  const leave = () => {
+    const now = snapshot();
+    const text = JSON.stringify(now);
+    if (finished || sending || text === stored) return;
+    // Nothing written, or written and taken back: no draft to make, and none made before to find.
+    if (id === null && text === initial) return;
+    clearTimeout(timer);
+    const payload = JSON.stringify({ ...now, key, rev: ++rev });
+    const keepalive = new Blob([payload]).size <= KEEPALIVE_BYTES;
+    // "New message" goes back to it, even if its id is never learnt here.
+    remember();
+    fetch("/api/drafts" + (id === null ? "" : "/" + id), { method: id === null ? "POST" : "PUT",
+      keepalive, credentials: "same-origin", headers: { "Content-Type": "application/json" },
+      body: payload }).catch(() => { /* the page is gone */ });
+    sentOnLeave = true;
+    // Sent to outlive the page: a save the page's going hidden asks for next has nothing more to
+    // send. One that may not has it sent again, the same way as a save while the dialog is open.
+    if (keepalive) stored = text;
+  };
+  // Back from the browser's cache: whether a request sent as the page was left arrived is not
+  // known, so it is made again -- with the same key, so the server keeps one draft, and its id is
+  // learnt. Nothing was sent, nothing is made again.
+  const back = (e) => {
+    if (!e.persisted || !sentOnLeave || finished || sending) return;
+    sentOnLeave = false;
+    stored = null;
+    save();
+  };
+  /** The id of the draft on the server, if there is one: one created as the page was left, its id
+      not learnt, is found by its key. */
+  const settle = () => {
+    if (id === null && rev > 0) stored = null;
+    return save();
+  };
+  const hidden = () => { if (document.visibilityState === "hidden") save(); };
+
+  const title = reply ? (all ? "Reply all" : "Reply") : "New message";
+  const dlg = openDialog(title, (close) => {
     sendButton.addEventListener("click", async () => {
       error.textContent = "";
       const message = { to: fields(to), cc: fields(cc), bcc: fields(bcc), subject: subject.value,
@@ -540,15 +681,57 @@ async function composeDialog({ reply, all } = {}) {
       }
       sendButton.disabled = true;
       sendButton.textContent = "Sending…";
+      await settle();
+      sending = true;
+      // The server discards the draft once the message is sent.
+      if (id !== null) message.draft = id;
       try {
-        if (reply) await api("POST", `notifications/${reply.id}/reply`, message);
+        if (reply) await api("POST", `notifications/${reply.id}/reply`, { ...message, all: !!all });
         else await api("POST", `sources/${encodeURIComponent(from.value)}/messages`, message);
+        finished = true;
+        forget();
         close();
         refresh();
       } catch (err) {
+        sending = false;
         error.textContent = err.message;
         sendButton.disabled = false;
         sendButton.textContent = "Send";
+      }
+    });
+    const discard = async () => {
+      if (body.value.trim() && !confirm("Discard this draft?")) return;
+      clearTimeout(timer);
+      // Nothing more to save, but the draft made as the page was left, to find.
+      if (id === null && rev > 0) await settle();
+      await saving;
+      finished = true;
+      if (id !== null) {
+        try { await api("DELETE", `drafts/${id}`); }
+        catch (err) { finished = false; error.textContent = err.message; return; }
+      }
+      forget();
+      close();
+    };
+    mailButton.addEventListener("click", async () => {
+      error.textContent = "";
+      mailButton.disabled = true;
+      await save(true);
+      try {
+        if (id === null) throw new Error("the draft is not saved");
+        const res = await api("POST", `drafts/${id}/mail`);
+        status.textContent = `Copy saved in ${res.mailDraft.folder} ` + clock(new Date());
+        // The copy before is deleted; if that fails, angelia tries again with the next copy.
+        if (res.previous?.error) {
+          error.textContent = `The copy saved before could not be deleted (${res.previous.error}); ` +
+            "it will be tried again.";
+        } else if (res.previous?.markedDeleted) {
+          status.textContent += "; the copy before is only flagged deleted";
+        }
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        mailButton.disabled = false;
       }
     });
     // Ctrl+Enter sends, as in mail programs.
@@ -558,16 +741,60 @@ async function composeDialog({ reply, all } = {}) {
     return [
       row("From", from), row("To", to), row("Cc", cc), row("Bcc", bcc), subjectRow,
       body, error,
-      h("div", { class: "buttons end" }, h("button", { onclick: close }, "Cancel"), sendButton),
+      h("div", { class: "buttons" },
+        h("button", { onclick: discard, title: "Delete this draft and close" }, "Discard"),
+        mailButton, status,
+        h("span", { class: "spacer" }),
+        h("button", { onclick: close, title: "Close; the draft is kept" }, "Close"), sendButton),
     ];
   }, "compose-dialog");
-  // Escape closes a dialog; not one with a message written in it, unasked.
-  dlg.addEventListener("cancel", (e) => {
-    if (body.value !== draft.body && !confirm("Discard this message?")) e.preventDefault();
+  if (saved) status.textContent = "Draft from " + when(saved.updatedAt);
+  // Saved a second after typing stops, and whenever the page is hidden or left.
+  dlg.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(save, 1000); });
+  from.addEventListener("change", () => save());
+  document.addEventListener("visibilitychange", hidden);
+  window.addEventListener("pagehide", leave);
+  window.addEventListener("pageshow", back);
+  // Escape, Close or sending: whatever is written is kept, unless sent or discarded.
+  dlg.addEventListener("close", () => {
+    document.removeEventListener("visibilitychange", hidden);
+    window.removeEventListener("pagehide", leave);
+    window.removeEventListener("pageshow", back);
+    save().then(refresh);
   });
   // A reply is written above the quote.
-  if (reply) { body.focus(); body.setSelectionRange(0, 0); }
+  if (reply && !saved) { body.focus(); body.setSelectionRange(0, 0); }
+  else if (saved) body.focus();
   return dlg;
+}
+
+/** The drafts kept on the server, to go back to or discard. Their text is shown as text, as
+    everything else here. */
+async function draftsDialog() {
+  let drafts;
+  try { drafts = await api("GET", "drafts"); } catch (err) { alert(err.message); return; }
+  return openDialog("Drafts", (close) => {
+    const items = h("div", { class: "draft-list" });
+    const render = () => fill(items, drafts.length ? drafts.map((d) => h("div", { class: "draft-item" },
+      h("div", { class: "item", role: "button", tabindex: 0,
+        onclick: () => { close(); composeDialog({ resume: d }); },
+        onkeydown: (e) => { if (e.key === "Enter") { close(); composeDialog({ resume: d }); } } },
+        h("span", { class: "who" }, h("span", { class: "source-tag" }, d.source),
+          "To: " + (list(d.to.concat(d.cc, d.bcc)) || "…")),
+        h("span", { class: "when" }, (d.inReplyTo != null ? "↩ " : "") + when(d.updatedAt)),
+        h("span", { class: "title" }, d.subject || "(no subject)"),
+        h("span", { class: "snippet" }, snippet(d.body))),
+      h("button", { title: "Delete this draft", onclick: async () => {
+        if (!confirm("Discard this draft?")) return;
+        try { await api("DELETE", `drafts/${d.id}`); } catch (err) { alert(err.message); return; }
+        drafts = drafts.filter((x) => x !== d);
+        render();
+        loadMeta();
+      } }, "Discard"))) : h("p", { class: "empty" }, "No drafts."));
+    const list = (xs) => xs.join(", ");
+    render();
+    return [items, h("div", { class: "buttons end" }, h("button", { onclick: close }, "Close"))];
+  }, "drafts-dialog");
 }
 
 /* ---------- message bodies ---------- */
