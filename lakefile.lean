@@ -6,7 +6,7 @@ package angelia where
   version := v!"0.1.0"
   testDriver := "test"
 
-require leansqlite from git "https://github.com/leanprover/leansqlite" @ "v4.35.0"
+require leansqlite from git "https://github.com/leanprover/leansqlite" @ "v4.37.0"
 
 @[default_target]
 lean_lib Angelia
